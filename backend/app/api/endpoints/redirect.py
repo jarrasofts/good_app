@@ -53,8 +53,21 @@ MAX_REFERRER_LENGTH = 2048
 MAX_USER_AGENT_LENGTH = 512
 
 
-@router.get(
+@router.api_route(
     "/{short_code}",
+    # GET **and HEAD**. FastAPI's APIRoute -- unlike Starlette's plain Route --
+    # does NOT add HEAD automatically to a GET route, so `@router.get` alone
+    # makes every short link answer 405 to a HEAD request.
+    #
+    # That is a genuine interoperability bug for a link shortener specifically:
+    # link validators, crawlers, uptime monitors and the unfurlers behind Slack,
+    # Discord and iMessage all probe with HEAD. Every one of them would report
+    # every link as broken. HEAD on a redirect is also the cheapest possible
+    # check -- headers only, no body -- so it is exactly what they should use.
+    #
+    # Starlette returns the handler's headers with an empty body for HEAD, so
+    # the same function serves both without change.
+    methods=["GET", "HEAD"],
     status_code=status.HTTP_301_MOVED_PERMANENTLY,
     summary="Redirect to the original URL",
     response_class=RedirectResponse,

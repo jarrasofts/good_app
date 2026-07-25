@@ -51,6 +51,35 @@ class TestRedirect:
         response = await client.get(f"/{created_link['short_code']}")
         assert response.headers["referrer-policy"] == "no-referrer"
 
+    async def test_head_is_supported(
+        self, client: Any, created_link: dict[str, Any]
+    ) -> None:
+        """HEAD must return the same 301 and headers as GET, with no body.
+
+        FastAPI's APIRoute -- unlike Starlette's plain Route -- does not add
+        HEAD to a GET route automatically, so `@router.get` alone answers 405.
+        For a link shortener that is a real interoperability failure: link
+        validators, crawlers, uptime monitors and the unfurlers behind Slack,
+        Discord and iMessage all probe with HEAD, and every one of them would
+        report every short link as broken.
+
+        Found by the smoke test against a live deployment, not by any unit test.
+        """
+        response = await client.head(f"/{created_link['short_code']}")
+
+        assert response.status_code == 301
+        assert response.headers["location"] == "https://example.com/destination"
+        assert "max-age" in response.headers["cache-control"]
+        # HEAD responses carry the headers but never a body.
+        assert response.content == b""
+
+    async def test_head_on_an_unknown_code_is_404_not_405(self, client: Any) -> None:
+        """The method must be allowed even when the code does not exist --
+        otherwise a validator cannot distinguish 'broken link' from
+        'this service rejects HEAD'."""
+        response = await client.head("/nosuchcodehead")
+        assert response.status_code == 404
+
     async def test_unknown_code_returns_404(self, client: Any) -> None:
         response = await client.get("/doesnotexist")
 

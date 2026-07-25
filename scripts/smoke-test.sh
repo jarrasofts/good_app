@@ -152,7 +152,11 @@ else
     fail "GET /${SHORT_CODE} returned ${REDIRECT_STATUS}, expected 301"
 fi
 
-LOCATION="$(printf '%s' "$REDIRECT_HEADERS" | grep -i '^location:' | tr -d '\r' | awk '{print $2}')"
+# `|| true` matters: with `set -e`, a `grep` that matches nothing returns 1 and
+# kills the whole script. A 405 has no Location header, so the FIRST failure was
+# aborting the run and hiding every later check -- the exact opposite of what a
+# smoke test is for. A test harness must survive the failures it exists to find.
+LOCATION="$(printf '%s' "$REDIRECT_HEADERS" | grep -i '^location:' | tr -d '\r' | awk '{print $2}' || true)"
 if [[ "$LOCATION" == "$LONG_URL" ]]; then
     pass "Location header points at the original URL"
 else
