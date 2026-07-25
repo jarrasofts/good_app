@@ -47,7 +47,29 @@ spec:
       # Never restart in place -- `backoffLimit` creates a fresh pod instead,
       # which gives clean logs per attempt.
       restartPolicy: Never
-      serviceAccountName: {{ include "urlshortener.serviceAccountName" . }}
+
+      # DELIBERATELY the `default` ServiceAccount, not the application's.
+      #
+      # This Job is a `pre-install` hook, so it runs BEFORE Helm applies the
+      # regular manifests -- and the application ServiceAccount is one of those
+      # regular manifests. Naming it here makes the Job unschedulable:
+      #
+      #   pods "urlshortener-migrate-1-" is forbidden: error looking up service
+      #   account urlshortener/urlshortener: serviceaccount not found
+      #
+      # The failure happens at pod *creation*, so there are no pod logs to
+      # diagnose from -- only the Job's events, which nothing surfaces by
+      # default. Meanwhile the Job burns its activeDeadlineSeconds while
+      # `helm --atomic --wait` blocks, so the mistake costs ten minutes.
+      #
+      # A hook may only reference resources that already exist or are themselves
+      # earlier-weighted hooks. This Job needs no Kubernetes API access at all
+      # -- it opens a TCP connection to RDS and runs Alembic -- so the default
+      # account with no mounted token is exactly right.
+      #
+      # If it ever DOES need IRSA (to fetch credentials from Secrets Manager
+      # itself, say), give the ServiceAccount the same hook annotations with a
+      # lower `hook-weight` (e.g. "-10") so it is created first.
       automountServiceAccountToken: false
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:

@@ -81,6 +81,53 @@ class TestProductionHardening:
         assert settings.is_production is False
 
 
+class TestEnvironmentVocabulary:
+    """The app and the infrastructure must agree on what an environment is called.
+
+    These are cross-boundary contract tests. They exist because the chart's own
+    default (`environment: development`) was rejected by Settings, so every pod
+    crash-looped on startup in a real deployment -- and nothing caught it,
+    because `helm lint` and `helm template` render YAML without ever starting
+    the application. Only an actual deploy surfaced it.
+    """
+
+    @pytest.mark.parametrize(
+        # Every value terraform/variables.tf permits for `environment`. Inlined
+        # rather than a class attribute so ruff's RUF012 (mutable class default)
+        # does not fire on what is really just parametrize data.
+        "environment",
+        ["development", "staging", "production"],
+    )
+    def test_every_terraform_environment_is_accepted(self, environment: str) -> None:
+        """A value Terraform accepts must never crash the application."""
+        overrides: dict[str, object] = {"environment": environment}
+        # Production additionally demands the hardening settings, so supply them
+        # rather than skipping the case -- production is exactly the value most
+        # worth checking.
+        if environment == "production":
+            overrides = {**VALID_PRODUCTION}
+
+        settings = Settings(**overrides)  # type: ignore[arg-type]
+        assert settings.environment == environment
+
+    @pytest.mark.parametrize("environment", ["local", "test", "development", "staging"])
+    def test_only_production_triggers_hardening(self, environment: str) -> None:
+        """A placeholder key must not block a non-production deployment."""
+        settings = Settings(environment=environment, admin_api_key="change-me-in-production")
+        assert settings.is_production is False
+
+    def test_the_helm_chart_default_is_deployable(self) -> None:
+        """`values.yaml` ships `environment: development`. If that is not a legal
+        value, the chart cannot deploy with its own defaults."""
+        assert Settings(environment="development").environment == "development"
+
+    def test_development_is_not_treated_as_local(self) -> None:
+        """They are distinct concepts: `local` is a laptop, `development` is a
+        real deployed environment on real infrastructure."""
+        assert Settings(environment="development").is_testing is False
+        assert Settings(environment="development").is_production is False
+
+
 class TestUrlValidation:
     def test_a_synchronous_database_url_is_rejected(self) -> None:
         """The API is async; a psycopg2 DSN here would block the event loop."""

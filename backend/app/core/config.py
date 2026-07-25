@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 from pydantic import Field, SecretStr, computed_field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-Environment = Literal["local", "test", "staging", "production"]
+Environment = Literal["local", "test", "development", "staging", "production"]
 
 # A deliberately obvious placeholder. If this value survives to production the
 # application refuses to boot (see the model validator at the bottom).
