@@ -382,6 +382,10 @@ jobs:
     if: always()
     steps:
       - name: Report
+        # This job checks nothing out, so the workflow-level
+        # `working-directory: backend` would point at a directory that does not
+        # exist and bash could not start.
+        working-directory: .
         run: |
           {
             echo "## Backend CI"
@@ -399,4 +403,5 @@ jobs:
         # `needs.*.result` is 'skipped' for jobs that did not run; only an
         # actual failure should fail the summary.
         if: contains(needs.*.result, 'failure')
+        working-directory: .
         run: exit 1
