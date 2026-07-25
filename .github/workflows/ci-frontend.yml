@@ -288,10 +288,23 @@ jobs:
           ignore-unfixed: true
         continue-on-error: true
 
+      - name: Check whether a SARIF report was produced
+        id: sarif
+        # `continue-on-error` on the scan means the report may not exist, and
+        # the upload action hard-fails on a missing path. A *scanner* failure
+        # must not fail the *build*.
+        run: |
+          if [ -f trivy-frontend.sarif ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Trivy produced no SARIF report; skipping the upload."
+          fi
+
       - name: Upload the scan results
         uses: github/codeql-action/upload-sarif@v3
-        # Needs GitHub Advanced Security on a private repo -- see ci-backend.yml.
-        if: always()
+        # Also needs GitHub Advanced Security on a private repo -- see ci-backend.yml.
+        if: always() && steps.sarif.outputs.exists == 'true'
         with:
           sarif_file: trivy-frontend.sarif
           category: trivy-frontend-image

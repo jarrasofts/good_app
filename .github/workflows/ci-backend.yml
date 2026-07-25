@@ -144,10 +144,14 @@ jobs:
         # security workflow is what enforces remediation.
         continue-on-error: true
 
-      - name: Bandit-equivalent security lint (ruff S rules)
-        # The `S` ruleset is Bandit reimplemented in ruff, so it runs in the
-        # same pass as the rest of the linting -- no second tool to maintain.
-        run: poetry run ruff check --select S --output-format=github .
+      # NOTE: there is deliberately no separate "run ruff with --select S" step
+      # here. The `S` (flake8-bandit) ruleset is already in `select` in
+      # pyproject.toml, so the Lint job enforces it against the project's real
+      # configuration. Re-running it with an explicit `--select S` would
+      # *override* the project's `ignore` list -- reporting findings the agreed
+      # configuration deliberately waives (S104: binding 0.0.0.0, which is
+      # correct inside a container) and giving two security verdicts that
+      # disagree with each other.
 
       - name: Trivy filesystem scan
         uses: aquasecurity/trivy-action@v0.36.0
@@ -159,12 +163,23 @@ jobs:
           severity: CRITICAL,HIGH
           ignore-unfixed: true # no action possible on an unfixed CVE
 
+      - name: Check whether a SARIF report was produced
+        id: fs_sarif
+        run: |
+          if [ -f backend/trivy-backend-fs.sarif ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Trivy produced no SARIF report; skipping the upload."
+          fi
+        working-directory: .
+
       - name: Upload SARIF
         uses: github/codeql-action/upload-sarif@v3
         # Code scanning uploads need GitHub Advanced Security on a private
         # repository. The scan itself is the value; publishing to the Security
         # tab is a bonus that must not fail the build when GHAS is absent.
-        if: always()
+        if: always() && steps.fs_sarif.outputs.exists == 'true'
         continue-on-error: true
         with:
           sarif_file: backend/trivy-backend-fs.sarif
@@ -327,9 +342,20 @@ jobs:
           ignore-unfixed: true
         continue-on-error: true
 
+      - name: Check whether a SARIF report was produced
+        id: sarif
+        run: |
+          if [ -f backend/trivy-image.sarif ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Trivy produced no SARIF report; skipping the upload."
+          fi
+        working-directory: .
+
       - name: Upload the image scan
         uses: github/codeql-action/upload-sarif@v3
-        if: always()
+        if: always() && steps.sarif.outputs.exists == 'true'
         with:
           sarif_file: backend/trivy-image.sarif
           category: trivy-backend-image

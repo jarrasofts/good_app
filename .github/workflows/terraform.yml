@@ -83,6 +83,10 @@ jobs:
         env:
           STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
           PLAN_ROLE: ${{ secrets.AWS_TERRAFORM_PLAN_ROLE_ARN }}
+        # The workflow-level default is `terraform/`, but this job deliberately
+        # does not check the repository out (it only inspects secrets), so that
+        # directory does not exist and bash cannot start in it.
+        working-directory: .
         run: |
           if [ -n "$STATE_BUCKET" ] && [ -n "$PLAN_ROLE" ]; then
             echo "configured=true" >> "$GITHUB_OUTPUT"
