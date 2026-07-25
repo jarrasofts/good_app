@@ -1,0 +1,144 @@
+# =============================================================================
+# Local kind cluster.
+#
+# The closest thing to the EKS deployment that runs on a laptop: same chart,
+# same templates, same probes, same migration hook, same ingress routing. What
+# differs is everything AWS provided -- PostgreSQL and Redis run as in-cluster
+# StatefulSets from this chart rather than as RDS and ElastiCache.
+#
+# Sized for a Docker Desktop VM with 4GB. One replica of everything: the point
+# here is to exercise the mechanics, not the redundancy.
+# =============================================================================
+
+environment: development
+
+global:
+  # The chart composes {registry}/{repository}-{component}:{tag}, so these
+  # render as `local/urlshortener-backend:local`. Nothing named `local` exists
+  # as a registry -- the images are side-loaded into the node with
+  # `kind load docker-image`, and IfNotPresent stops kubelet trying to fetch
+  # them. With `Always` every pod would fail with ImagePullBackOff.
+  imageRegistry: local
+  imageRepository: urlshortener
+  imageTag: local
+  imagePullPolicy: IfNotPresent
+
+config:
+  # kind maps host :8080 to the node's :80, so this is the origin as a browser
+  # on the host sees it. It has to match, or the short URLs the API hands back
+  # point somewhere that does not resolve.
+  baseUrl: "http://localhost:8080"
+  corsOrigins: "http://localhost:8080"
+  logLevel: INFO
+  logJson: true
+
+  # One hop: ingress-nginx only. There is no Cloudflare in front of this.
+  trustedProxyHops: 1
+
+  hstsEnabled: false
+  blockPrivateUrlTargets: false # so you can shorten http://localhost:... in tests
+  rateLimitEnabled: true
+  otelEnabled: false
+
+# The chart generates the Secret, composing DATABASE_URL and REDIS_URL from the
+# in-cluster hostnames. In AWS this is false and the Secret is created
+# out-of-band from Secrets Manager.
+secrets:
+  create: true
+
+# -----------------------------------------------------------------------------
+# One replica each, autoscaling off
+#
+# The HPAs are disabled rather than left on: a single-node kind cluster has no
+# spare capacity to scale into, and an HPA reporting <unknown> because
+# metrics-server is missing is the exact false-comfort this project ran into on
+# EKS. Turn them on deliberately, after installing metrics-server.
+# -----------------------------------------------------------------------------
+backend:
+  replicaCount: 1
+  autoscaling:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+worker:
+  replicaCount: 1
+  concurrency: 2 # 2 rather than 4: each prefork child costs ~60m before any work
+  autoscaling:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      memory: 384Mi
+
+frontend:
+  replicaCount: 1
+  autoscaling:
+    enabled: false
+
+# -----------------------------------------------------------------------------
+# Ingress
+#
+# `host: localhost` matches the Host header a browser sends to
+# http://localhost:8080. ingress-nginx matches the longest prefix, so /api and
+# /health must be their own paths or the frontend's / swallows them.
+# -----------------------------------------------------------------------------
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: localhost
+      paths:
+        - path: /api
+          pathType: Prefix
+          service: backend
+        - path: /health
+          pathType: Prefix
+          service: backend
+        - path: /
+          pathType: Prefix
+          service: frontend
+
+# -----------------------------------------------------------------------------
+# In-cluster data tier — the part AWS provided in the real deployment
+# -----------------------------------------------------------------------------
+postgresql:
+  enabled: true
+  persistence:
+    enabled: false # ephemeral: `kind delete cluster` takes it all anyway
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      memory: 512Mi
+
+redis:
+  enabled: true
+  persistence:
+    enabled: false
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+# No Prometheus Operator here, so its CRDs do not exist and a ServiceMonitor
+# would fail the apply with "no matches for kind".
+monitoring:
+  serviceMonitor:
+    enabled: false
+  prometheusRule:
+    enabled: false
+
+# kind's default CNI (kindnet) does not enforce NetworkPolicy. Creating policies
+# nothing enforces is worse than creating none: the cluster looks segmented.
+networkPolicy:
+  enabled: false

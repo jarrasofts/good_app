@@ -146,6 +146,7 @@ helm-lint: ## Lint the Helm chart against every values file
 	helm lint k8s/helm/urlshortener --strict
 	helm lint k8s/helm/urlshortener --strict --values k8s/helm/urlshortener/values-staging.yaml
 	helm lint k8s/helm/urlshortener --strict --values k8s/helm/urlshortener/values-production.yaml
+	helm lint k8s/helm/urlshortener --strict --values k8s/helm/urlshortener/values-kind.yaml
 
 helm-template: ## Render the chart to stdout (for reviewing a change)
 	helm template urlshortener k8s/helm/urlshortener \
