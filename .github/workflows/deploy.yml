@@ -110,10 +110,25 @@ jobs:
     needs: [preflight]
     # Three conditions: the cluster must be configured, CI must have passed, and
     # the operator must not have asked for a rollback instead.
+    # The head_repository check matters now that this repository is public.
+    #
+    # `workflow_run` fires in the context of the BASE repository, with its
+    # secrets -- that is the whole "pwn request" family of attacks. The
+    # `branches: [main]` filter is not sufficient on its own: it matches the
+    # triggering run's head_branch, and anyone can open a pull request from a
+    # fork whose branch is literally named `main`. Requiring that the triggering
+    # run came from this repository closes it.
+    #
+    # The blast radius was already small -- actions/checkout in a workflow_run
+    # job checks out the default branch, not the fork's code, and the fork's CI
+    # never publishes images so the deploy would stall and fail -- but "fails
+    # confusingly after ten minutes" is not a security control.
     if: >-
       needs.preflight.outputs.deploy_configured == 'true' &&
       ((github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'deploy') ||
-       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'))
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     outputs:
       environment: ${{ steps.resolve.outputs.environment }}
       image_tag: ${{ steps.resolve.outputs.image_tag }}
@@ -276,6 +291,16 @@ jobs:
           role-to-assume: ${{ secrets.AWS_STAGING_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: gha-deploy-staging-${{ github.run_id }}
+
+      - name: Mask the AWS account id
+        # Workflow logs are PUBLIC on a public repository, and the account id is
+        # about to appear in every ECR image reference this job prints. It is
+        # not a credential -- IAM is what protects the account -- but it is a
+        # free gift to anyone enumerating roles, so there is no reason to
+        # publish it. Registering the mask here redacts it from every later
+        # line, including inside longer strings.
+        run: |
+          echo "::add-mask::$(aws sts get-caller-identity --query Account --output text)"
 
       - name: Log in to Amazon ECR
         id: ecr
@@ -456,6 +481,16 @@ jobs:
           role-to-assume: ${{ secrets.AWS_PRODUCTION_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: gha-deploy-production-${{ github.run_id }}
+
+      - name: Mask the AWS account id
+        # Workflow logs are PUBLIC on a public repository, and the account id is
+        # about to appear in every ECR image reference this job prints. It is
+        # not a credential -- IAM is what protects the account -- but it is a
+        # free gift to anyone enumerating roles, so there is no reason to
+        # publish it. Registering the mask here redacts it from every later
+        # line, including inside longer strings.
+        run: |
+          echo "::add-mask::$(aws sts get-caller-identity --query Account --output text)"
 
       - name: Log in to Amazon ECR
         id: ecr
