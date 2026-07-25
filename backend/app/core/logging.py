@@ -56,11 +56,16 @@ def add_open_telemetry_context(
     recording the ids are all-zero and therefore noise.
     """
     try:
-        from opentelemetry import trace
+        # Imported from the defining submodule rather than as
+        # `from opentelemetry import trace` + `trace.get_current_span()`:
+        # opentelemetry re-exports that name in a way mypy's strict
+        # `no_implicit_reexport` rejects, reporting a valid call as
+        # "module has no attribute".
+        from opentelemetry.trace import get_current_span
     except ImportError:  # pragma: no cover - otel is an optional extra
         return event_dict
 
-    span = trace.get_current_span()
+    span = get_current_span()
     context = span.get_span_context()
     if context.is_valid:
         # 32/16 hex chars is the W3C trace-context wire format that Tempo,

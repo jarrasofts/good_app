@@ -64,14 +64,43 @@ env:
 
 jobs:
   # ===========================================================================
+  preflight:
+    name: Check for cluster configuration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      deploy_configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - name: Are the AWS/EKS deployment secrets present?
+        id: check
+        # Without a cluster and an OIDC role there is nothing to deploy TO. A
+        # repository that has not provisioned its infrastructure yet should see
+        # this workflow skip, not fail -- a permanently red Deploy badge trains
+        # people to ignore the one signal that matters.
+        #
+        # Only the *presence* of each secret is tested; values are never echoed.
+        env:
+          STAGING_ROLE: ${{ secrets.AWS_STAGING_DEPLOY_ROLE_ARN }}
+          STAGING_CLUSTER: ${{ secrets.EKS_STAGING_CLUSTER_NAME }}
+        run: |
+          if [ -n "$STAGING_ROLE" ] && [ -n "$STAGING_CLUSTER" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::AWS_STAGING_DEPLOY_ROLE_ARN / EKS_STAGING_CLUSTER_NAME are not set, so deployment is skipped. Configure them (and the production equivalents) to enable it."
+          fi
+
+  # ===========================================================================
   prepare:
     name: Resolve the deployment target
     runs-on: ubuntu-24.04
-    # Never deploy the output of a failed CI run, and skip the whole deploy
-    # path when the operator asked for a rollback instead.
+    needs: [preflight]
+    # Three conditions: the cluster must be configured, CI must have passed, and
+    # the operator must not have asked for a rollback instead.
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'deploy') ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+      needs.preflight.outputs.deploy_configured == 'true' &&
+      ((github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'deploy') ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'))
     outputs:
       environment: ${{ steps.resolve.outputs.environment }}
       image_tag: ${{ steps.resolve.outputs.image_tag }}
@@ -118,7 +147,7 @@ jobs:
       - name: Scan the rendered manifests
         # Catches a missing securityContext, a privileged container or a
         # writable root filesystem before it is applied, not after.
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: config
           scan-ref: /tmp/rendered.yaml

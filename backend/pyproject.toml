@@ -158,6 +158,10 @@ module = [
     "jsonschema.*",
 ]
 ignore_missing_imports = true
+# `strict` implies `no_implicit_reexport`, but opentelemetry re-exports names
+# such as `trace.get_current_span` from submodules in a form mypy does not
+# accept -- so a perfectly valid call reads as "module has no attribute".
+implicit_reexport = true
 
 [[tool.mypy.overrides]]
 # Celery's decorators (`@app.task`, `@signal.connect`) are untyped, so under
@@ -166,6 +170,19 @@ ignore_missing_imports = true
 # `# type: ignore` comments that would also mask real errors.
 module = "app.core.celery_app"
 disallow_untyped_decorators = false
+# `CeleryInstrumentor` (an optional OTel extra) is an untyped callable.
+disallow_untyped_calls = false
+
+[[tool.mypy.overrides]]
+# The OpenTelemetry instrumentation packages are only partially typed: several
+# instrumentors (AsyncPGInstrumentor among them) are untyped callables, so
+# `disallow_untyped_calls` fires on every one. `ignore_missing_imports` does not
+# help -- that covers a *missing* package, not an installed but untyped one.
+#
+# This reproduces only where the optional OTel extras are actually installed,
+# which is why it passed locally and failed in CI.
+module = "app.core.telemetry"
+disallow_untyped_calls = false
 
 [[tool.mypy.overrides]]
 module = "app.tests.*"
