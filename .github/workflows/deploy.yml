@@ -247,6 +247,27 @@ jobs:
             done
           done
 
+      - name: Show the OIDC subject claim
+        # "Not authorized to perform sts:AssumeRoleWithWebIdentity" tells you the
+        # trust policy did not match and NOTHING about which condition failed.
+        # Printing the claim the token actually carries turns that guessing game
+        # into a diff. Only the non-secret claims are printed -- never the JWT
+        # itself, which is a bearer credential until it expires.
+        run: |
+          set -euo pipefail
+          token=$(curl -sS \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['value'])")
+          python3 - "$token" <<'PY'
+          import base64, json, sys
+          payload = sys.argv[1].split('.')[1]
+          payload += '=' * (-len(payload) % 4)
+          claims = json.loads(base64.urlsafe_b64decode(payload))
+          interesting = ('sub', 'aud', 'repository', 'environment', 'ref', 'event_name')
+          print(json.dumps({k: claims[k] for k in interesting if k in claims}, indent=2))
+          PY
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
