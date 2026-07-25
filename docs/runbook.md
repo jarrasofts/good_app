@@ -719,6 +719,68 @@ key automatically on 401 and re-prompts, so nobody gets stuck.
 
 ---
 
+## Deploying to AWS with your own domain
+
+```bash
+export CLOUDFLARE_API_TOKEN=...          # scoped to Zone:DNS:Edit on ONE zone
+export APP_HOSTNAME=short.example.com
+
+./scripts/aws/bootstrap-backend.sh eu-west-1   # once per account
+./scripts/aws/deploy.sh eu-west-1
+
+# ... verify ...
+
+APP_HOSTNAME=short.example.com ./scripts/aws/teardown.sh eu-west-1
+```
+
+`deploy.sh` creates the DNS record **after** the load balancer exists (its
+hostname cannot be known before then) and derives three settings from it. Each
+one fails silently if you add a domain without it:
+
+| Setting | Symptom if wrong |
+|---------|------------------|
+| `config.baseUrl` | Short links point at the raw ELB hostname, not your domain |
+| `ingress.hosts[0].host` | Ingress matches on `Host`; requests 404 before reaching a pod |
+| `config.trustedProxyHops` | With Cloudflare the chain is `<client>, <cf-edge>`. At 1 hop the app treats the **Cloudflare** address as the client, so every visitor shares one rate-limit bucket |
+
+`teardown.sh` removes the record **first**, before its target stops existing.
+AWS reuses ELB hostnames, so a dangling CNAME can eventually resolve to someone
+else's load balancer.
+
+### DNS management by hand
+
+```bash
+./scripts/aws/cloudflare-dns.sh get    short.example.com
+./scripts/aws/cloudflare-dns.sh upsert short.example.com <lb-hostname-or-ip>
+./scripts/aws/cloudflare-dns.sh delete short.example.com
+```
+
+Record type is chosen from the target: `A` for IPv4, `AAAA` for IPv6, `CNAME`
+otherwise. Exit code `2` means "not configured" and is treated as a skip, not a
+failure.
+
+### Caveats
+
+* **`Flexible` SSL leaves Cloudflare→origin unencrypted.** The orange cloud gives
+  your users HTTPS with no certificate work on AWS, but the leg from Cloudflare
+  to the load balancer is plain HTTP across the public internet. Acceptable for
+  a test; use `Full (strict)` with a real certificate otherwise.
+* **HSTS stays off.** If the orange cloud is later switched off while a browser
+  holds an HSTS pin, that browser refuses to fall back to HTTP and the site is
+  unreachable until the pin expires.
+* **Cloudflare caches the 301s.** Redirects carry
+  `Cache-Control: public, max-age=300, immutable`, so the edge serves them
+  without touching the cluster — good for load, worse for click counts. See
+  [ADR-006](ADR.md#adr-006-301-permanent-redirects). Add a Page Rule bypassing
+  cache on short-code paths if you need accurate analytics.
+* **For a long-lived cluster, use `external-dns` instead.** These scripts suit an
+  ephemeral environment, where provisioning a Cloudflare token *into* a cluster
+  you are about to delete would be worse. A permanent cluster wants continuous
+  reconciliation: `--provider=cloudflare --registry=txt --policy=upsert-only`
+  (start with `upsert-only`; `sync` can delete records it believes it owns).
+
+---
+
 ## Local development
 
 ```bash

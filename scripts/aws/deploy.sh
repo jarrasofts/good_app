@@ -137,6 +137,67 @@ done
 [[ -n "$LB_HOST" ]] || die "load balancer did not get a hostname"
 ok "load balancer: ${LB_HOST}"
 
+# -----------------------------------------------------------------------------
+# Optional: point a real domain at the load balancer.
+#
+# This has to happen HERE, not earlier: the NLB hostname does not exist until
+# ingress-nginx has created it. That is precisely why the DNS record cannot just
+# be committed to a values file the way the domain itself can.
+#
+# The three derived settings below are not cosmetic. Each one silently
+# misbehaves if the domain is added without it:
+#
+#   PUBLIC_URL -> config.baseUrl
+#       What POST /api/links echoes back. Left as the LB hostname, every short
+#       link you hand out points at an ELB address instead of your domain.
+#
+#   INGRESS_HOST -> ingress.hosts[0].host
+#       The ingress rule matches on Host. A request for short.example.com
+#       matches no rule and 404s before reaching any pod.
+#
+#   PROXY_HOPS -> config.trustedProxyHops
+#       With Cloudflare the chain is `<client>, <cf-edge>`. At 1 hop the app
+#       reads the CLOUDFLARE address as the client, so every visitor shares a
+#       single rate-limit bucket and throttles everyone else. 2 is correct for
+#       Cloudflare + ingress-nginx.
+# -----------------------------------------------------------------------------
+INGRESS_HOST="$LB_HOST"
+PUBLIC_URL="http://${LB_HOST}"
+PROXY_HOPS=1
+
+if [[ -n "${APP_HOSTNAME:-}" ]]; then
+    # `set +e` around the call: exit code 2 means "not configured", which is a
+    # skip rather than a failure, and `set -e` would abort the deploy on it.
+    set +e
+    ./scripts/aws/cloudflare-dns.sh upsert "$APP_HOSTNAME" "$LB_HOST"
+    DNS_STATUS=$?
+    set -e
+
+    case "$DNS_STATUS" in
+        0)
+            INGRESS_HOST="$APP_HOSTNAME"
+            if [[ "${CLOUDFLARE_PROXIED:-true}" == "true" ]]; then
+                # Cloudflare terminates TLS, so the public URL is https even
+                # though the origin only ever serves http.
+                PUBLIC_URL="https://${APP_HOSTNAME}"
+                PROXY_HOPS=2
+            else
+                PUBLIC_URL="http://${APP_HOSTNAME}"
+                PROXY_HOPS=1
+            fi
+            ok "public URL: ${PUBLIC_URL}"
+            ;;
+        2)
+            warn "APP_HOSTNAME is set but CLOUDFLARE_API_TOKEN is not -- using the LB hostname"
+            ;;
+        *)
+            die "DNS update failed; refusing to deploy behind a hostname that does not resolve"
+            ;;
+    esac
+else
+    info "APP_HOSTNAME not set -- using the load balancer hostname over plain HTTP"
+fi
+
 # =============================================================================
 step "4/6  Secrets: AWS Secrets Manager -> Kubernetes"
 # =============================================================================
@@ -178,8 +239,12 @@ helm upgrade --install urlshortener "$CHART" \
     --set global.imageRepository="urlshortener" \
     --set global.imageTag="$IMAGE_TAG" \
     --set environment=development \
-    --set config.baseUrl="http://${LB_HOST}" \
-    --set config.corsOrigins="http://${LB_HOST}" \
+    --set config.baseUrl="${PUBLIC_URL}" \
+    --set config.corsOrigins="${PUBLIC_URL}" \
+    --set config.trustedProxyHops="${PROXY_HOPS}" \
+    `# HSTS stays off even behind Cloudflare TLS. If the orange cloud is ever` \
+    `# switched off afterwards, a browser holding the HSTS pin refuses to fall` \
+    `# back to http and the site is unreachable until the pin expires.` \
     --set config.hstsEnabled=false \
     --set secrets.create=false \
     --set secrets.existingSecret=urlshortener-secrets \
@@ -188,7 +253,7 @@ helm upgrade --install urlshortener "$CHART" \
     --set postgresql.external.database="$DB_NAME" \
     --set redis.enabled=false \
     --set redis.external.host="$REDIS_HOST" \
-    --set ingress.hosts[0].host="$LB_HOST" \
+    --set ingress.hosts[0].host="$INGRESS_HOST" \
     --set ingress.hosts[0].paths[0].path=/api \
     --set ingress.hosts[0].paths[0].pathType=Prefix \
     --set ingress.hosts[0].paths[0].service=backend \
@@ -212,10 +277,18 @@ kubectl get pods -n "$NAMESPACE" -o wide
 # =============================================================================
 step "6/6  Ready"
 # =============================================================================
-printf '\n%sPublic URL:%s  http://%s\n' "$GREEN" "$RESET" "$LB_HOST"
-printf '%sDashboard:%s   http://%s/analytics\n' "$GREEN" "$RESET" "$LB_HOST"
+printf '\n%sPublic URL:%s  %s\n' "$GREEN" "$RESET" "$PUBLIC_URL"
+printf '%sDashboard:%s   %s/analytics\n' "$GREEN" "$RESET" "$PUBLIC_URL"
+if [[ "$INGRESS_HOST" != "$LB_HOST" ]]; then
+    printf '%sOrigin:%s      %s  (Cloudflare proxies to this)\n' "$GREEN" "$RESET" "$LB_HOST"
+fi
 echo
-info "Verify:  ADMIN_API_KEY=\$(aws secretsmanager get-secret-value --secret-id ${APP_SECRET_ARN} --region ${REGION} --query SecretString --output text | python -c \"import json,sys;print(json.load(sys.stdin)['ADMIN_API_KEY'])\") ./scripts/smoke-test.sh http://${LB_HOST}"
+info "Verify:  ADMIN_API_KEY=\$(aws secretsmanager get-secret-value --secret-id ${APP_SECRET_ARN} --region ${REGION} --query SecretString --output text | python -c \"import json,sys;print(json.load(sys.stdin)['ADMIN_API_KEY'])\") ./scripts/smoke-test.sh ${PUBLIC_URL}"
 echo
 printf '%sREMEMBER:%s this costs ~$0.45/hour. Tear it down with:\n' "$YELLOW" "$RESET"
-printf '  ./scripts/aws/teardown.sh %s\n\n' "$REGION"
+if [[ -n "${APP_HOSTNAME:-}" ]]; then
+    printf '  APP_HOSTNAME=%s ./scripts/aws/teardown.sh %s\n' "$APP_HOSTNAME" "$REGION"
+    printf '  (passing APP_HOSTNAME is what removes the DNS record too)\n\n'
+else
+    printf '  ./scripts/aws/teardown.sh %s\n\n' "$REGION"
+fi

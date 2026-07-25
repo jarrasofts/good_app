@@ -18,6 +18,7 @@
 # teardown leaves money on the meter.
 #
 # So the order is:
+#   0. delete the DNS record            (before its target stops existing)
 #   1. helm uninstall the application   (removes its Services)
 #   2. helm uninstall ingress-nginx     (removes the NLB)
 #   3. delete any remaining LoadBalancer Services, as a safety net
@@ -27,6 +28,9 @@
 #
 # Step 4 is not optional. Load balancer deletion is asynchronous; Terraform will
 # race it and lose.
+#
+# Pass APP_HOSTNAME (and CLOUDFLARE_API_TOKEN) to have step 0 do anything:
+#   APP_HOSTNAME=short.example.com ./scripts/aws/teardown.sh eu-west-1
 #
 # The script is idempotent and safe to re-run after a partial failure.
 # =============================================================================
@@ -51,7 +55,27 @@ warn() { printf '%s  WARN%s  %s\n' "$YELLOW" "$RESET" "$1"; }
 info() { printf '        %s\n' "$1"; }
 
 # -----------------------------------------------------------------------------
-step "1/6  Remove the Kubernetes workloads"
+step "0/7  Remove the DNS record"
+# -----------------------------------------------------------------------------
+# First, deliberately. Once the load balancer is gone the record points at
+# nothing, and a CNAME dangling at a deleted ELB hostname is worse than no
+# record at all: AWS reuses those hostnames, so it can eventually resolve to
+# somebody else's load balancer.
+#
+# Skipped silently when APP_HOSTNAME or CLOUDFLARE_API_TOKEN is unset.
+if [[ -n "${APP_HOSTNAME:-}" ]]; then
+    ./scripts/aws/cloudflare-dns.sh delete "$APP_HOSTNAME"
+    case $? in
+        0) : ;;
+        2) info "CLOUDFLARE_API_TOKEN not set -- leaving DNS alone" ;;
+        *) warn "could not delete the DNS record for ${APP_HOSTNAME}; remove it by hand" ;;
+    esac
+else
+    info "APP_HOSTNAME not set -- no DNS record to remove"
+fi
+
+# -----------------------------------------------------------------------------
+step "1/7  Remove the Kubernetes workloads"
 # -----------------------------------------------------------------------------
 if "$AWS" eks describe-cluster --name "$CLUSTER" --region "$REGION" >/dev/null 2>&1; then
     "$AWS" eks update-kubeconfig --name "$CLUSTER" --region "$REGION" >/dev/null 2>&1 \
@@ -67,7 +91,7 @@ else
 fi
 
 # -----------------------------------------------------------------------------
-step "2/6  Remove the ingress controller (this is what owns the load balancer)"
+step "2/7  Remove the ingress controller (this is what owns the load balancer)"
 # -----------------------------------------------------------------------------
 if command -v helm >/dev/null 2>&1 && command -v kubectl >/dev/null 2>&1; then
     helm uninstall ingress-nginx -n ingress-nginx --wait --timeout 5m 2>/dev/null \
@@ -76,7 +100,7 @@ if command -v helm >/dev/null 2>&1 && command -v kubectl >/dev/null 2>&1; then
 fi
 
 # -----------------------------------------------------------------------------
-step "3/6  Safety net: delete any remaining LoadBalancer Services"
+step "3/7  Safety net: delete any remaining LoadBalancer Services"
 # -----------------------------------------------------------------------------
 # A Service the Helm releases did not own -- left by a failed install, or created
 # by hand during debugging -- still holds an NLB and still blocks the VPC.
@@ -98,7 +122,7 @@ else
 fi
 
 # -----------------------------------------------------------------------------
-step "4/6  Wait for the load balancers to actually disappear"
+step "4/7  Wait for the load balancers to actually disappear"
 # -----------------------------------------------------------------------------
 # THE STEP PEOPLE SKIP. Deletion is asynchronous: the API returns immediately,
 # but the ENIs linger for a minute or two, and Terraform will race them.
@@ -128,7 +152,7 @@ done
 (( SECONDS >= DEADLINE )) && warn "timed out waiting; destroy may fail on VPC dependencies"
 
 # -----------------------------------------------------------------------------
-step "5/6  terraform destroy"
+step "5/7  terraform destroy"
 # -----------------------------------------------------------------------------
 if [[ -d "$TF_DIR/.terraform" ]]; then
     (cd "$TF_DIR" && terraform destroy \
@@ -142,7 +166,7 @@ else
 fi
 
 # -----------------------------------------------------------------------------
-step "6/6  Audit: is anything still billable?"
+step "6/7  Audit: is anything still billable?"
 # -----------------------------------------------------------------------------
 # Trust but verify. A clean 'destroy' message is not the same as an empty
 # account, and the difference shows up on next month's bill.
