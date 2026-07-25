@@ -48,6 +48,15 @@ owner_team  = "platform-engineering"
 # all. Costs nothing: IAM and access entries are free.
 github_repository = "jarrasofts/good_app"
 
+# The numeric IDs are NOT optional decoration. This repository's OIDC tokens
+# carry an immutable subject claim -- repo:OWNER@<id>/REPO@<id>:environment:NAME
+# -- and a trust policy written against the documented name-only form matches
+# nothing, failing with an "AssumeRoleWithWebIdentity not authorized" error that
+# names no cause. Rediscover them with:
+#   gh api repos/jarrasofts/good_app --jq '{repo: .id, owner: .owner.id}'
+github_owner_id      = "181700065"
+github_repository_id = "1311908874"
+
 # Only `staging` exists as a real target today. `production` is listed so the
 # trust policy is ready, but the Deploy workflow will keep skipping it until the
 # production secrets are set -- which is the honest state of affairs.

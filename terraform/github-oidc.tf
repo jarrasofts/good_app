@@ -49,6 +49,25 @@ variable "github_repository" {
   }
 }
 
+variable "github_owner_id" {
+  description = <<-DESC
+    Numeric ID of the repository owner, e.g. "181700065". Required whenever
+    GitHub issues IMMUTABLE subject claims -- see the long note below. Find it
+    with: gh api repos/OWNER/REPO --jq .owner.id
+  DESC
+  type        = string
+  default     = ""
+}
+
+variable "github_repository_id" {
+  description = <<-DESC
+    Numeric ID of the repository, e.g. "1311908874". Find it with:
+    gh api repos/OWNER/REPO --jq .id
+  DESC
+  type        = string
+  default     = ""
+}
+
 variable "github_deploy_environments" {
   description = <<-DESC
     GitHub Environment names permitted to assume the deploy role. Must match the
@@ -84,10 +103,43 @@ locals {
     : var.github_oidc_provider_arn
   ) : ""
 
-  # repo:OWNER/REPO:environment:NAME -- one entry per environment that deploys.
+  github_owner     = local.github_oidc_enabled ? split("/", var.github_repository)[0] : ""
+  github_repo_name = local.github_oidc_enabled ? split("/", var.github_repository)[1] : ""
+
+  # IMMUTABLE SUBJECT CLAIMS -- the thing that makes every first attempt fail.
+  #
+  # Every guide, and GitHub's own documentation, shows the subject as
+  #
+  #     repo:OWNER/REPO:environment:NAME
+  #
+  # This repository's tokens actually carry
+  #
+  #     repo:OWNER@181700065/REPO@1311908874:environment:NAME
+  #
+  # with the owner's and repository's numeric IDs embedded. AWS answers the
+  # mismatch with "Not authorized to perform sts:AssumeRoleWithWebIdentity" and
+  # says nothing about which condition failed -- the same error it returns for a
+  # role that does not exist, which is what makes this so slow to diagnose. The
+  # only reliable way to see it is to decode the token's claims inside the job.
+  #
+  # The IDs exist because names are recyclable and IDs are not. Rename a
+  # repository and someone else may register the old name; a policy matching on
+  # the name alone would then trust their repository. Pinning the ID closes
+  # that, so this form is strictly better -- it is just undocumented in most
+  # places and invisible until it fails.
+  github_repo_selector = (
+    var.github_owner_id != "" && var.github_repository_id != ""
+    ? format(
+      "%s@%s/%s@%s",
+      local.github_owner, var.github_owner_id,
+      local.github_repo_name, var.github_repository_id,
+    )
+    : var.github_repository
+  )
+
   github_subject_claims = [
     for environment in var.github_deploy_environments :
-    "repo:${var.github_repository}:environment:${environment}"
+    "repo:${local.github_repo_selector}:environment:${environment}"
   ]
 }
 
