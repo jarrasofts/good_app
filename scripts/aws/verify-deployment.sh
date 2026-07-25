@@ -101,24 +101,35 @@ section "2. Cache-aside  (ADR-002)"
 POD="$(kubectl -n "$NAMESPACE" get pod -l app.kubernetes.io/component=backend \
     -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
 
+# Prometheus counters are PER POD, and the ingress load-balances across every
+# backend replica. Reading one pod's counter therefore misses any request that
+# landed on a different one -- which reported "0 -> 0" while the cache was
+# working perfectly. Sum across all replicas instead.
+cache_metric_total() {
+    local result="$1" total=0 value
+    for p in $(kubectl -n "$NAMESPACE" get pod -l app.kubernetes.io/component=backend \
+                 -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+        value="$(kubectl -n "$NAMESPACE" exec "$p" -- python -c "
+import urllib.request, re, sys
+metrics = urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode()
+pattern = r'urlshortener_cache_operations_total\{[^}]*result=\"' + sys.argv[1] + r'\"[^}]*\} ([0-9.e+]+)'
+print(sum(float(x) for x in re.findall(pattern, metrics)) or 0)" "$result" 2>/dev/null || echo 0)"
+        total="$("$PY" -c "print(float('$total') + float('${value:-0}'))")"
+    done
+    printf '%s' "$total"
+}
+
 if [[ -n "$POD" ]]; then
-    HITS_BEFORE="$(kubectl -n "$NAMESPACE" exec "$POD" -- python -c "
-import urllib.request,re
-m=urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode()
-print(sum(float(x) for x in re.findall(r'urlshortener_cache_operations_total\{[^}]*result=\"hit\"[^}]*\} ([0-9.e+]+)', m)) or 0)" 2>/dev/null || echo 0)"
+    HITS_BEFORE="$(cache_metric_total hit)"
+    # Enough requests that every replica is very likely to serve at least one.
+    for _ in $(seq 1 12); do curl -sS -o /dev/null "$URL/$CODE"; done
+    HITS_AFTER="$(cache_metric_total hit)"
 
-    for _ in 1 2 3 4 5; do curl -sS -o /dev/null "$URL/$CODE"; done
-
-    HITS_AFTER="$(kubectl -n "$NAMESPACE" exec "$POD" -- python -c "
-import urllib.request,re
-m=urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode()
-print(sum(float(x) for x in re.findall(r'urlshortener_cache_operations_total\{[^}]*result=\"hit\"[^}]*\} ([0-9.e+]+)', m)) or 0)" 2>/dev/null || echo 0)"
-
-    note "cache hits: ${HITS_BEFORE} -> ${HITS_AFTER}"
+    note "cache hits across all replicas: ${HITS_BEFORE} -> ${HITS_AFTER}"
     if "$PY" -c "import sys; sys.exit(0 if float('$HITS_AFTER') > float('$HITS_BEFORE') else 1)" 2>/dev/null; then
         pass "repeat lookups served from ElastiCache, not PostgreSQL"
     else
-        warn "cache-hit counter did not move (requests may have hit a different replica)"
+        fail "cache-hit counter did not move -- cache-aside is not working"
     fi
 else
     warn "no backend pod found -- skipping in-cluster cache checks"
@@ -140,14 +151,12 @@ else
 fi
 
 if [[ -n "$POD" ]]; then
-    NEG="$(kubectl -n "$NAMESPACE" exec "$POD" -- python -c "
-import urllib.request,re
-m=urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode()
-print(sum(float(x) for x in re.findall(r'urlshortener_cache_operations_total\{[^}]*result=\"negative\"[^}]*\} ([0-9.e+]+)', m)) or 0)" 2>/dev/null || echo 0)"
+    # Summed across replicas for the same reason as the cache-hit counter.
+    NEG="$(cache_metric_total negative)"
     if "$PY" -c "import sys; sys.exit(0 if float('$NEG') > 0 else 1)" 2>/dev/null; then
         pass "negative-cache hits recorded (${NEG}) -- scans absorbed before PostgreSQL"
     else
-        warn "no negative-cache hits counted yet"
+        fail "no negative-cache hits -- unknown codes are reaching PostgreSQL every time"
     fi
 fi
 
@@ -218,18 +227,53 @@ fi
 # =============================================================================
 section "7. Kubernetes"
 # =============================================================================
-READY="$(kubectl -n "$NAMESPACE" get pods --no-headers 2>/dev/null | awk '$2 ~ /^([0-9]+)\/\1$/ && $3=="Running"' | wc -l)"
-TOTAL="$(kubectl -n "$NAMESPACE" get pods --no-headers 2>/dev/null | wc -l)"
+# `awk` uses POSIX ERE, which has NO backreferences. The obvious
+# `$2 ~ /^([0-9]+)\/\1$/` to match "1/1" therefore never matches anything, and
+# every pod reads as not-ready even when all of them are -- this reported
+# "0/4 pods ready" against a completely healthy cluster. Split the field.
+# Exclude `Completed` pods. The migration Job leaves one behind until its
+# ttlSecondsAfterFinished expires, and counting it as "not ready" reported
+# 4/5 on a fully healthy deployment -- a Completed Job pod is a SUCCESS marker.
+READY="$(kubectl -n "$NAMESPACE" get pods --no-headers 2>/dev/null \
+    | awk '$3!="Completed" {split($2,a,"/"); if (a[1]==a[2] && a[1]>0 && $3=="Running") n++} END {print n+0}')"
+TOTAL="$(kubectl -n "$NAMESPACE" get pods --no-headers 2>/dev/null | awk '$3!="Completed"' | wc -l)"
 (( TOTAL > 0 && READY == TOTAL )) && pass "all ${READY}/${TOTAL} pods Running and Ready" \
                                   || fail "${READY}/${TOTAL} pods ready"
 
-kubectl -n "$NAMESPACE" get jobs --no-headers 2>/dev/null | grep -q '1/1' \
-    && pass "migration Job completed (ran as a pre-install hook, before any pod)" \
-    || warn "no completed migration Job found"
+# The migration Job carries `hook-delete-policy: hook-succeeded`, so on success
+# it is REMOVED. Its absence is evidence of success, not failure -- looking for
+# a completed Job warned on a perfectly healthy deployment. Check the effect.
+MIGRATED="$(kubectl -n "$NAMESPACE" exec "$POD" -- python -c "
+import asyncio
+from sqlalchemy import text
+from app.db.session import get_engine
+async def main():
+    async with get_engine().connect() as c:
+        r = await c.execute(text(\"select count(*) from pg_tables where schemaname='public' and tablename in ('links','click_events','alembic_version')\"))
+        print(r.scalar())
+asyncio.run(main())" 2>/dev/null | tail -1)"
+if [[ "${MIGRATED:-0}" == "3" ]]; then
+    pass "migrations applied -- links, click_events and alembic_version all exist"
+else
+    fail "expected 3 tables from the migration, found ${MIGRATED:-0}"
+fi
 
-HPA_OK="$(kubectl -n "$NAMESPACE" get hpa --no-headers 2>/dev/null | grep -cv '<unknown>')"
-(( HPA_OK > 0 )) && pass "${HPA_OK} HPA(s) reporting real metrics" \
-                 || warn "HPAs show <unknown> (metrics-server may still be warming up)"
+# An HPA showing `<unknown>` is not "warming up" -- it almost always means the
+# metrics API is absent, and the autoscaling will therefore NEVER fire. EKS does
+# not ship metrics-server and nothing surfaces the dependency, so this is a
+# FAILURE rather than a warning: a cluster that looks autoscaled but is not is
+# more dangerous than one that obviously is not.
+if ! kubectl get apiservice v1beta1.metrics.k8s.io >/dev/null 2>&1; then
+    fail "metrics-server is absent -- every HPA is inert and will never scale"
+else
+    HPA_TOTAL="$(kubectl -n "$NAMESPACE" get hpa --no-headers 2>/dev/null | wc -l)"
+    HPA_OK="$(kubectl -n "$NAMESPACE" get hpa --no-headers 2>/dev/null | grep -cv '<unknown>' || true)"
+    if (( HPA_TOTAL > 0 && HPA_OK == HPA_TOTAL )); then
+        pass "${HPA_OK}/${HPA_TOTAL} HPA(s) reporting real metrics"
+    else
+        fail "${HPA_OK}/${HPA_TOTAL} HPAs have metrics; the rest will never scale"
+    fi
+fi
 
 READY_JSON="$(kubectl -n "$NAMESPACE" exec "$POD" -- python -c "
 import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8000/health/ready').read().decode())" 2>/dev/null)"

@@ -245,13 +245,30 @@ worker:
   replicaCount: 2
   concurrency: 4
 
-  # Workers are bursty and CPU-light; a smaller request packs them densely.
+  # THE CPU REQUEST MUST COVER THE POOL'S IDLE BASELINE, not a guess.
+  #
+  # This was 50m, which is wrong for a Celery *prefork* pool: `concurrency: 4`
+  # forks four children plus a parent, and that costs ~136m before a single task
+  # is processed. Measured on a live cluster, not estimated.
+  #
+  # The consequence is not a slow worker -- it is a runaway bill. HPA utilisation
+  # is computed against the REQUEST, so 136m used against a 50m request reads as
+  # 272% versus a 75% target, and the autoscaler scales straight to maxReplicas
+  # while the queue is completely empty. The cluster looks busy, ten pods exist,
+  # and none of them has anything to do.
+  #
+  # Rule of thumb: measure the idle pod with `kubectl top pod`, set the request
+  # above that, and only then pick an HPA target. A request that is smaller than
+  # baseline makes every HPA target meaningless.
+  #
+  # Scale this with `worker.concurrency` -- roughly 60m per prefork child plus
+  # ~40m for the parent.
   resources:
     requests:
-      cpu: 50m
-      memory: 192Mi
+      cpu: 250m
+      memory: 256Mi
     limits:
-      memory: 384Mi
+      memory: 512Mi
 
   autoscaling:
     enabled: true

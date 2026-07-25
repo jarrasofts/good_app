@@ -91,6 +91,13 @@ db_backup_retention_days = 1
 db_deletion_protection = false
 skip_final_snapshot    = true
 
+# NOTE ON THE CELERY WORKER (set via Helm, not here):
+# `worker.concurrency` drives the CPU request, because a prefork pool costs
+# roughly 60m per child plus ~40m for the parent BEFORE any task runs. On these
+# t3.small nodes, concurrency 4 with the chart's default 250m request is the
+# practical ceiling -- two worker replicas would otherwise not fit alongside
+# the API, the frontend and kube-system.
+
 # -----------------------------------------------------------------------------
 # ElastiCache — single node
 # -----------------------------------------------------------------------------

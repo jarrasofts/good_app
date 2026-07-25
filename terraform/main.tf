@@ -261,6 +261,21 @@ module "eks" {
       most_recent              = true
       service_account_role_arn = module.ebs_csi_irsa.iam_role_arn
     }
+
+    # WITHOUT THIS, EVERY HorizontalPodAutoscaler IS DECORATION.
+    #
+    # EKS does not install metrics-server, and nothing warns you: the HPA
+    # objects are created happily and simply report `<unknown>` for every
+    # target forever. So the cluster looks autoscaled, `kubectl get hpa`
+    # returns rows, and the replica count never moves -- including during the
+    # traffic spike the autoscaling existed for.
+    #
+    # Found by verifying a live deployment, not by any plan or lint: nothing in
+    # the Helm chart or the Terraform expresses the dependency between an HPA
+    # and the metrics API that feeds it.
+    metrics-server = {
+      most_recent = true
+    }
   }
 
   eks_managed_node_group_defaults = {
@@ -269,6 +284,30 @@ module "eks" {
     # patch and to attack.
     ami_type       = "BOTTLEROCKET_x86_64"
     instance_types = var.node_instance_types
+
+    # RAISE THE POD-PER-NODE CEILING TO MATCH PREFIX DELEGATION.
+    #
+    # `ENABLE_PREFIX_DELEGATION=true` on the vpc-cni addon (above) lifts the
+    # *IP address* limit -- but kubelet's `--max-pods` is computed from the
+    # instance type at BOOTSTRAP and is not affected by it. Enabling prefix
+    # delegation without also raising max-pods therefore does nothing at all.
+    #
+    # Observed on this cluster: t3.small nodes reported `allocatable.pods: 8`.
+    # With kube-system, ingress-nginx and the application, two nodes were
+    # completely full at 16 pods, and adding metrics-server left a backend
+    # replica and the migration Job Pending with
+    #
+    #     0/2 nodes are available: 2 Too many pods
+    #
+    # -- which reads like a resource shortage but is nothing of the kind: CPU
+    # was at 26% and memory at 60%.
+    #
+    # With the ceiling raised, the scheduler is bounded by the CPU and memory
+    # requests instead, which is what those requests are for.
+    bootstrap_extra_args = <<-TOML
+      [settings.kubernetes]
+      max-pods = 110
+    TOML
 
     # IMDSv2 required. IMDSv1 is the mechanism behind most cloud SSRF-to-IAM
     # escalations; hop limit 1 stops a container from reaching it at all.
