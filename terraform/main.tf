@@ -114,6 +114,13 @@ module "vpc_endpoints" {
   source  = "terraform-aws-modules/vpc/aws//modules/vpc-endpoints"
   version = "~> 5.13"
 
+  # OPT-IN, and the default is off. Interface endpoints bill per availability
+  # zone: four endpoints across three AZs is twelve ENIs at ~$0.01/hr, about
+  # $88/month before any data transfer. They only earn that back at meaningful
+  # image-pull volume; below that they cost several times the NAT charges they
+  # were added to avoid. See `enable_vpc_endpoints` in variables.tf.
+  count = var.enable_vpc_endpoints ? 1 : 0
+
   vpc_id = module.vpc.vpc_id
 
   endpoints = {
@@ -128,26 +135,26 @@ module "vpc_endpoints" {
       service             = "ecr.api"
       private_dns_enabled = true
       subnet_ids          = module.vpc.private_subnets
-      security_group_ids  = [aws_security_group.vpc_endpoints.id]
+      security_group_ids  = [aws_security_group.vpc_endpoints[0].id]
     }
     ecr_dkr = {
       service             = "ecr.dkr"
       private_dns_enabled = true
       subnet_ids          = module.vpc.private_subnets
-      security_group_ids  = [aws_security_group.vpc_endpoints.id]
+      security_group_ids  = [aws_security_group.vpc_endpoints[0].id]
     }
     # So pods can read their secrets without egressing through NAT.
     secretsmanager = {
       service             = "secretsmanager"
       private_dns_enabled = true
       subnet_ids          = module.vpc.private_subnets
-      security_group_ids  = [aws_security_group.vpc_endpoints.id]
+      security_group_ids  = [aws_security_group.vpc_endpoints[0].id]
     }
     logs = {
       service             = "logs"
       private_dns_enabled = true
       subnet_ids          = module.vpc.private_subnets
-      security_group_ids  = [aws_security_group.vpc_endpoints.id]
+      security_group_ids  = [aws_security_group.vpc_endpoints[0].id]
     }
   }
 
@@ -155,6 +162,8 @@ module "vpc_endpoints" {
 }
 
 resource "aws_security_group" "vpc_endpoints" {
+  count = var.enable_vpc_endpoints ? 1 : 0
+
   name_prefix = "${local.name}-vpce-"
   description = "Allow HTTPS from inside the VPC to the interface endpoints"
   vpc_id      = module.vpc.vpc_id
@@ -426,9 +435,11 @@ resource "random_password" "database" {
 resource "aws_secretsmanager_secret" "database" {
   name_prefix = "${local.name}/database-"
   description = "RDS master credentials for ${local.name}"
-  # 7 days rather than the 30-day default: long enough to recover a mistake,
-  # short enough that a name can be reused during an incident.
-  recovery_window_in_days = 7
+  # Defaults to 7 days rather than AWS's 30: long enough to recover a mistake,
+  # short enough that a name can be reused during an incident. An ephemeral
+  # environment sets 0, because a scheduled-for-deletion secret keeps its name
+  # reserved and a destroy/apply cycle inside the window fails outright.
+  recovery_window_in_days = var.secret_recovery_window_days
 
   tags = local.tags
 }
@@ -538,9 +549,11 @@ resource "aws_db_instance" "main" {
 
   deletion_protection = var.db_deletion_protection && var.enable_deletion_protection
   # A final snapshot is the difference between a recoverable mistake and a
-  # resume-generating event.
-  skip_final_snapshot       = false
-  final_snapshot_identifier = "${local.name}-final-${formatdate("YYYYMMDDhhmmss", timestamp())}"
+  # resume-generating event, so this defaults to taking one. An ephemeral
+  # environment opts out explicitly -- otherwise the snapshot outlives the
+  # `terraform destroy` and quietly keeps billing for storage.
+  skip_final_snapshot       = var.skip_final_snapshot
+  final_snapshot_identifier = var.skip_final_snapshot ? null : "${local.name}-final-${formatdate("YYYYMMDDhhmmss", timestamp())}"
 
   performance_insights_enabled          = true
   performance_insights_retention_period = 7
@@ -706,7 +719,7 @@ resource "random_password" "ip_hash_salt" {
 resource "aws_secretsmanager_secret" "app" {
   name_prefix             = "${local.name}/app-"
   description             = "Application secrets for ${local.name}"
-  recovery_window_in_days = 7
+  recovery_window_in_days = var.secret_recovery_window_days
 
   tags = local.tags
 }
@@ -735,6 +748,11 @@ resource "aws_ecr_repository" "backend" {
   # "roll back to the previous tag" a meaningful instruction.
   image_tag_mutability = "IMMUTABLE"
 
+  # Without this, `terraform destroy` fails on any repository that has ever been
+  # pushed to -- stranding the repository, its images and their storage cost
+  # behind a half-destroyed stack.
+  force_delete = var.ecr_force_delete
+
   image_scanning_configuration {
     scan_on_push = true
   }
@@ -749,6 +767,7 @@ resource "aws_ecr_repository" "backend" {
 resource "aws_ecr_repository" "frontend" {
   name                 = "${var.project_name}-frontend"
   image_tag_mutability = "IMMUTABLE"
+  force_delete         = var.ecr_force_delete
 
   image_scanning_configuration {
     scan_on_push = true

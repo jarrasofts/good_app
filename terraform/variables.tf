@@ -300,3 +300,71 @@ variable "log_retention_days" {
     error_message = "log_retention_days must be one of the values CloudWatch accepts."
   }
 }
+
+# -----------------------------------------------------------------------------
+# Ephemeral / teardown behaviour
+#
+# These exist because a "deploy, verify, destroy" run has different needs from a
+# long-lived environment. Every one of them defaults to the SAFE (long-lived)
+# value; the ephemeral profile opts out explicitly. Getting this wrong in the
+# other direction -- defaulting to convenient -- is how production databases get
+# destroyed without a final snapshot.
+# -----------------------------------------------------------------------------
+variable "skip_final_snapshot" {
+  description = <<-EOT
+    Skip the RDS final snapshot on destroy.
+
+    MUST stay false for anything holding real data: the final snapshot is the
+    last line of defence against an accidental destroy. Set true only for a
+    throwaway environment, where the snapshot would otherwise linger and keep
+    costing storage after everything else is gone.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "secret_recovery_window_days" {
+  description = <<-EOT
+    Secrets Manager recovery window.
+
+    0 deletes immediately. Non-zero (7-30) keeps the secret recoverable, but the
+    name stays reserved for that whole period -- so a destroy/apply cycle inside
+    the window fails with "already scheduled for deletion". Use 0 for ephemeral
+    environments, 7+ for real ones.
+  EOT
+  type        = number
+  default     = 7
+
+  validation {
+    condition     = var.secret_recovery_window_days == 0 || (var.secret_recovery_window_days >= 7 && var.secret_recovery_window_days <= 30)
+    error_message = "secret_recovery_window_days must be 0 (immediate) or between 7 and 30."
+  }
+}
+
+variable "ecr_force_delete" {
+  description = <<-EOT
+    Allow `terraform destroy` to delete an ECR repository that still contains
+    images. Without it, destroy fails on any repository that was ever pushed to,
+    which strands the repository (and its storage cost) behind a half-torn-down
+    stack.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "enable_vpc_endpoints" {
+  description = <<-EOT
+    Create VPC interface endpoints for ECR, Secrets Manager and CloudWatch Logs.
+
+    COST WARNING: interface endpoints are billed per availability zone, so four
+    endpoints across three AZs is twelve ENIs at ~$0.01/hr each -- about
+    $88/month before any data transfer. They earn that back only at meaningful
+    image-pull volume, by avoiding NAT data-processing charges.
+
+    For a small or short-lived environment they cost several times more than the
+    NAT traffic they replace, which is why this defaults to false. Turn it on
+    for a busy production cluster, not for a review environment.
+  EOT
+  type        = bool
+  default     = false
+}
