@@ -44,7 +44,44 @@ done
 command -v "$AWS" >/dev/null 2>&1 || die "AWS CLI not found (set AWS_CLI)"
 
 ACCOUNT_ID="$("$AWS" sts get-caller-identity --query Account --output text)" \
-    || die "no valid AWS credentials -- run 'aws configure'"
+    || die "no valid AWS credentials -- run 'aws configure' or 'aws login'"
+
+# -----------------------------------------------------------------------------
+# Bridge the AWS CLI's credentials to Terraform.
+#
+# `aws login` and `aws sso login` store credentials in a CLI-specific cache that
+# the AWS SDK for Go -- which Terraform uses -- cannot read. Terraform then falls
+# through its whole provider chain and ends at the EC2 instance metadata
+# service, failing with a baffling
+#
+#     no EC2 IMDS role found ... 169.254.169.254 ... unreachable network
+#
+# even though `aws sts get-caller-identity` works perfectly. Exporting them as
+# environment variables is the supported bridge. Harmless when credentials are
+# already static: it re-exports the same values.
+# -----------------------------------------------------------------------------
+if "$AWS" configure export-credentials --format env >/dev/null 2>&1; then
+    eval "$("$AWS" configure export-credentials --format env)"
+    ok "credentials exported for Terraform"
+
+    # Temporary credentials expire. A deploy takes ~25 minutes and an EKS apply
+    # is a single uninterruptible operation, so expiry mid-flight leaves a
+    # half-built stack that is still billing. Fail BEFORE spending anything.
+    if [[ -n "${AWS_CREDENTIAL_EXPIRATION:-}" ]]; then
+        REMAINING_MIN="$(python -c "
+import datetime, sys
+exp = datetime.datetime.fromisoformat('${AWS_CREDENTIAL_EXPIRATION}'.replace('Z', '+00:00'))
+now = datetime.datetime.now(datetime.timezone.utc)
+print(int((exp - now).total_seconds() // 60))" 2>/dev/null || echo 999)"
+
+        if (( REMAINING_MIN < 40 )); then
+            die "credentials expire in ${REMAINING_MIN} minutes; a deploy needs ~25 and must not be interrupted.
+        Refresh them first (aws login / aws sso login), or use an IAM user
+        access key, which does not expire."
+        fi
+        info "credentials valid for another ${REMAINING_MIN} minutes"
+    fi
+fi
 ECR_REGISTRY="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com"
 IMAGE_TAG="$(git rev-parse --short=12 HEAD 2>/dev/null || date +%s)"
 

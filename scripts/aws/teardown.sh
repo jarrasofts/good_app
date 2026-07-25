@@ -54,6 +54,26 @@ ok()   { printf '%s  OK%s    %s\n' "$GREEN" "$RESET" "$1"; }
 warn() { printf '%s  WARN%s  %s\n' "$YELLOW" "$RESET" "$1"; }
 info() { printf '        %s\n' "$1"; }
 
+# Bridge the CLI's credentials to Terraform. `aws login` / `aws sso login` keep
+# them in a cache the AWS SDK for Go cannot read, so Terraform would otherwise
+# fall through to EC2 instance metadata and fail with an unreachable-network
+# error even though the CLI works fine. See the longer note in deploy.sh.
+#
+# Unlike deploy.sh this does NOT abort on a short expiry window: a teardown that
+# runs out of credentials halfway is still far better than one that never
+# started, and the script is idempotent -- refresh and re-run.
+if "$AWS" configure export-credentials --format env >/dev/null 2>&1; then
+    eval "$("$AWS" configure export-credentials --format env)"
+    if [[ -n "${AWS_CREDENTIAL_EXPIRATION:-}" ]]; then
+        REMAINING_MIN="$(python -c "
+import datetime
+exp = datetime.datetime.fromisoformat('${AWS_CREDENTIAL_EXPIRATION}'.replace('Z', '+00:00'))
+now = datetime.datetime.now(datetime.timezone.utc)
+print(int((exp - now).total_seconds() // 60))" 2>/dev/null || echo 999)"
+        (( REMAINING_MIN < 25 )) && warn "credentials expire in ${REMAINING_MIN} min; refresh and re-run if teardown stalls"
+    fi
+fi
+
 # -----------------------------------------------------------------------------
 step "0/7  Remove the DNS record"
 # -----------------------------------------------------------------------------
