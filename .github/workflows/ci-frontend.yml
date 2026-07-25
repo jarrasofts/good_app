@@ -296,8 +296,12 @@ jobs:
             VITE_API_BASE_URL=
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          provenance: true
-          sbom: true
+          # Disabled on pull requests: attestations produce a manifest list, and
+          # a PR build uses `load: true`, which the docker exporter cannot do
+          # for manifest lists. See the long note in ci-backend.yml. Published
+          # images are pushed to a registry and keep both.
+          provenance: ${{ github.event_name != 'pull_request' }}
+          sbom: ${{ github.event_name != 'pull_request' }}
 
       - name: Scan the image
         uses: aquasecurity/trivy-action@v0.36.0

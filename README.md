@@ -461,6 +461,7 @@ never tested.
 
 | Document | Contents |
 |----------|----------|
+| [docs/learning-runbook.md](docs/learning-runbook.md) | **Start here to learn the system.** A guided tour of AWS, Kubernetes, Helm, ECR, CI/CD, observability and Cloudflare, with commands you run yourself |
 | [docs/ADR.md](docs/ADR.md) | Ten decision records — context, alternatives seriously considered, and the cost accepted |
 | [docs/C4-diagrams.md](docs/C4-diagrams.md) | Context, container, component, sequence and deployment diagrams |
 | [docs/runbook.md](docs/runbook.md) | Incident procedures: every alert, every failure mode, the exact commands |
