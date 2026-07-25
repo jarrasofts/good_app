@@ -10,12 +10,20 @@
 name: CI · Frontend
 
 on:
+  # NO `paths:` filter on push, deliberately -- it is incompatible with the way
+  # deployments work.
+  #
+  # deploy.yml promotes a single commit SHA to an environment and expects both
+  # the backend and frontend images to exist at `sha-<commit>`. With a path
+  # filter, a commit touching only backend/ never builds a frontend image, so
+  # that SHA is undeployable: the release would reference a tag that was never
+  # published and every frontend pod would sit in ImagePullBackOff until
+  # --atomic rolled the whole thing back.
+  #
+  # The filter stays on pull_request, where nothing is deployed and the only
+  # cost of skipping is a few minutes of CI.
   push:
     branches: [main, develop]
-    paths:
-      - "frontend/**"
-      - "docker/nginx.conf"
-      - ".github/workflows/ci-frontend.yml"
   pull_request:
     branches: [main, develop]
     paths:

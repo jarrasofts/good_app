@@ -80,14 +80,27 @@ jobs:
         #
         # Only the *presence* of each secret is tested; values are never echoed.
         env:
+          TARGET: ${{ github.event.inputs.environment || 'staging' }}
           STAGING_ROLE: ${{ secrets.AWS_STAGING_DEPLOY_ROLE_ARN }}
           STAGING_CLUSTER: ${{ secrets.EKS_STAGING_CLUSTER_NAME }}
+          PRODUCTION_ROLE: ${{ secrets.AWS_PRODUCTION_DEPLOY_ROLE_ARN }}
+          PRODUCTION_CLUSTER: ${{ secrets.EKS_PRODUCTION_CLUSTER_NAME }}
         run: |
-          if [ -n "$STAGING_ROLE" ] && [ -n "$STAGING_CLUSTER" ]; then
+          # Check the environment actually being targeted. Checking staging's
+          # secrets and then deploying to production would pass preflight and
+          # fail later inside the deploy job with an opaque STS error.
+          if [ "$TARGET" = "production" ]; then
+            role="$PRODUCTION_ROLE"; cluster="$PRODUCTION_CLUSTER"
+          else
+            role="$STAGING_ROLE"; cluster="$STAGING_CLUSTER"
+          fi
+
+          if [ -n "$role" ] && [ -n "$cluster" ]; then
             echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "Deployment to ${TARGET} is configured."
           else
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::AWS_STAGING_DEPLOY_ROLE_ARN / EKS_STAGING_CLUSTER_NAME are not set, so deployment is skipped. Configure them (and the production equivalents) to enable it."
+            echo "::notice::No deploy role/cluster secret for ${TARGET}, so deployment is skipped. Run 'terraform output github_oidc_setup' for the commands that configure it."
           fi
 
   # ===========================================================================
@@ -107,6 +120,10 @@ jobs:
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
 
       - name: Resolve
         id: resolve
@@ -168,17 +185,66 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [prepare]
     if: needs.prepare.outputs.environment == 'staging'
-    timeout-minutes: 20
-    # A GitHub Environment: gives deployment history, per-environment secrets,
-    # and (for production below) a required-reviewer gate.
+    timeout-minutes: 25
+    # A GitHub Environment: gives deployment history, per-environment secrets
+    # and variables, and (for production below) a required-reviewer gate.
+    #
+    # It is also load-bearing for security. A job that declares `environment:`
+    # gets an OIDC token whose subject is `repo:OWNER/REPO:environment:staging`,
+    # and the AWS trust policy in terraform/github-oidc.tf accepts only those
+    # exact subjects. Delete this key and the deploy stops working -- by design.
     environment:
       name: staging
-      url: https://staging.sho.rt
+      url: ${{ vars.APP_URL }}
     permissions:
       contents: read
       id-token: write # OIDC federation to AWS -- no long-lived access keys
+    env:
+      NAMESPACE: ${{ vars.K8S_NAMESPACE }}
+      IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+      # The ECR repositories are named <prefix>-backend / <prefix>-frontend, and
+      # the chart composes the same shape from global.imageRepository.
+      ECR_PREFIX: ${{ vars.IMAGE_REPOSITORY_PREFIX || 'urlshortener' }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+
+      - name: Log in to ghcr.io
+        # Read-only: this is where CI published the images. They are promoted
+        # into ECR below rather than rebuilt, so what reaches the cluster is the
+        # byte-identical artifact the test suite ran against.
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Wait for CI to publish both images
+        # The two CI workflows finish independently and each one triggers this
+        # deploy, so the backend image can exist a few minutes before the
+        # frontend one. Failing here would report a broken pipeline for what is
+        # only a race, and deploying anyway would leave a pod in ImagePullBackOff
+        # until --atomic rolled the whole release back.
+        run: |
+          set -euo pipefail
+          for component in backend frontend; do
+            image="${REGISTRY}/${{ github.repository }}-${component}:${IMAGE_TAG}"
+            for attempt in $(seq 1 30); do
+              if docker manifest inspect "$image" >/dev/null 2>&1; then
+                echo "found  $image"
+                break
+              fi
+              if [ "$attempt" -eq 30 ]; then
+                echo "::error::${image} never appeared. Did CI · $(echo "$component" | sed 's/./\U&/') publish it?"
+                exit 1
+              fi
+              echo "waiting for $image (attempt ${attempt}/30)"
+              sleep 20
+            done
+          done
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -189,6 +255,40 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: gha-deploy-staging-${{ github.run_id }}
 
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Promote the CI-built images into ECR
+        # A registry-to-registry manifest copy: no rebuild, no pull-then-push of
+        # layers through the runner. The digest is preserved, which is what makes
+        # "the image we tested is the image we deployed" a fact rather than a
+        # hope.
+        #
+        # The nodes cannot pull from ghcr.io at all -- it is private and they
+        # hold no credentials for it -- whereas the node role already has ECR
+        # read access. That is the whole reason this step exists.
+        run: |
+          set -euo pipefail
+          for component in backend frontend; do
+            source_image="${REGISTRY}/${{ github.repository }}-${component}:${IMAGE_TAG}"
+            target_repository="${ECR_PREFIX}-${component}"
+            target_image="${{ steps.ecr.outputs.registry }}/${target_repository}:${IMAGE_TAG}"
+
+            # ECR repositories are created with IMMUTABLE tags, so re-pushing an
+            # existing tag is rejected outright. Re-running a deploy is a normal
+            # thing to do, so check first rather than treating it as an error.
+            if aws ecr describe-images \
+                 --repository-name "$target_repository" \
+                 --image-ids "imageTag=${IMAGE_TAG}" >/dev/null 2>&1; then
+              echo "already promoted  ${target_image}"
+              continue
+            fi
+
+            echo "promoting  ${source_image}  ->  ${target_image}"
+            docker buildx imagetools create --tag "$target_image" "$source_image"
+          done
+
       - name: Configure kubectl
         run: |
           aws eks update-kubeconfig \
@@ -196,15 +296,29 @@ jobs:
             --name "${{ secrets.EKS_STAGING_CLUSTER_NAME }}"
           kubectl version --client
 
+      - name: Capture the current revision (for rollback)
+        id: current
+        # --atomic only covers pods that never become ready. A release that
+        # rolls out cleanly but fails the smoke test needs this.
+        run: |
+          revision=$(helm history urlshortener -n "$NAMESPACE" -o json 2>/dev/null \
+            | python3 -c "import json,sys; h=json.load(sys.stdin); print(h[-1]['revision'] if h else 0)" 2>/dev/null || echo 0)
+          echo "revision=${revision}" >> "$GITHUB_OUTPUT"
+          echo "Current revision: ${revision}"
+
       - name: Deploy
+        # The infrastructure endpoints come from Environment variables, not from
+        # the values file: they carry an AWS account ID and hostnames that change
+        # every time Terraform rebuilds the stack.
         run: |
           helm upgrade --install urlshortener "${{ env.HELM_CHART_PATH }}" \
-            --namespace urlshortener-staging \
+            --namespace "$NAMESPACE" \
             --create-namespace \
             --values "${{ env.HELM_CHART_PATH }}/values-staging.yaml" \
-            --set global.imageTag="${{ needs.prepare.outputs.image_tag }}" \
-            --set global.imageRegistry="${{ env.REGISTRY }}" \
-            --set global.imageRepository="${{ github.repository }}" \
+            --set global.imageRegistry="${{ steps.ecr.outputs.registry }}" \
+            --set global.imageTag="${IMAGE_TAG}" \
+            --set postgresql.external.host="${{ vars.DB_HOST }}" \
+            --set redis.external.host="${{ vars.REDIS_HOST }}" \
             `# --atomic rolls the release back automatically if the new pods` \
             `# never become ready, so a bad deploy self-heals rather than` \
             `# leaving the release half-applied.` \
@@ -212,25 +326,45 @@ jobs:
             `# --wait blocks until every Deployment reports ready, which is what` \
             `# makes the smoke test below meaningful.` \
             --wait \
-            --timeout 10m
+            --timeout 12m
 
       - name: Verify the rollout
         run: |
-          kubectl --namespace urlshortener-staging rollout status \
-            deployment/urlshortener-backend --timeout=5m
-          kubectl --namespace urlshortener-staging rollout status \
-            deployment/urlshortener-worker --timeout=5m
-          kubectl --namespace urlshortener-staging rollout status \
-            deployment/urlshortener-frontend --timeout=5m
-          kubectl --namespace urlshortener-staging get pods
+          for deployment in backend worker frontend; do
+            kubectl --namespace "$NAMESPACE" rollout status \
+              "deployment/urlshortener-${deployment}" --timeout=5m
+          done
+          kubectl --namespace "$NAMESPACE" get pods
+
+      - name: Fetch the admin API key
+        # Read from Secrets Manager rather than copied into a GitHub secret, so
+        # there is exactly one place the key exists. Rotating it in AWS rotates
+        # it for the pipeline with nothing to remember.
+        run: |
+          set -euo pipefail
+          key=$(aws secretsmanager get-secret-value \
+                  --secret-id "${{ vars.APP_SECRET_ID }}" \
+                  --query SecretString --output text \
+                | python3 -c "import json,sys; print(json.load(sys.stdin)['ADMIN_API_KEY'])")
+          # Mask before it can reach a log line. `set -x` anywhere downstream,
+          # or a curl that echoes its headers, would otherwise print it.
+          echo "::add-mask::${key}"
+          echo "ADMIN_API_KEY=${key}" >> "$GITHUB_ENV"
 
       - name: Smoke test
         if: github.event.inputs.skip_smoke_test != 'true'
-        env:
-          ADMIN_API_KEY: ${{ secrets.STAGING_ADMIN_API_KEY }}
         run: |
           chmod +x scripts/smoke-test.sh
-          ./scripts/smoke-test.sh https://staging.sho.rt
+          ./scripts/smoke-test.sh "${{ vars.APP_URL }}"
+
+      - name: Roll back on smoke-test failure
+        if: failure() && steps.current.outputs.revision != '0'
+        run: |
+          echo "::error::Post-deploy verification failed — rolling back to revision ${{ steps.current.outputs.revision }}"
+          helm rollback urlshortener "${{ steps.current.outputs.revision }}" \
+            --namespace "$NAMESPACE" --wait --timeout 10m
+          kubectl --namespace "$NAMESPACE" rollout status \
+            deployment/urlshortener-backend --timeout=5m
 
       - name: Record the deployment
         if: always()
@@ -238,9 +372,11 @@ jobs:
           {
             echo "## Staging deployment"
             echo ""
-            echo "- **Image tag:** \`${{ needs.prepare.outputs.image_tag }}\`"
+            echo "- **Image tag:** \`${IMAGE_TAG}\`"
             echo "- **Commit:** \`${{ needs.prepare.outputs.sha }}\`"
-            echo "- **URL:** https://staging.sho.rt"
+            echo "- **URL:** ${{ vars.APP_URL }}"
+            echo "- **Namespace:** \`${NAMESPACE}\`"
+            echo "- **Previous revision:** ${{ steps.current.outputs.revision }}"
             echo "- **Result:** ${{ job.status }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -256,23 +392,40 @@ jobs:
       # reviewers. That is what turns "anyone can deploy to production" into a
       # two-person rule, and it is enforced by GitHub rather than by convention.
       name: production
-      url: https://sho.rt
+      url: ${{ vars.APP_URL }}
     permissions:
       contents: read
       id-token: write
+    env:
+      NAMESPACE: ${{ vars.K8S_NAMESPACE }}
+      IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+      ECR_PREFIX: ${{ vars.IMAGE_REPOSITORY_PREFIX || 'urlshortener' }}
     steps:
       - uses: actions/checkout@v4
 
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Verify the image exists and was built from this commit
         # Guards against a typo in a manual `image_tag` input sending an
-        # unrelated build to production.
+        # unrelated build to production. No waiting loop here, unlike staging:
+        # production is only ever reached by promoting something that has
+        # already been through staging, so a missing image is a real error.
         run: |
-          echo "Verifying ${{ env.REGISTRY }}/${{ github.repository }}-backend:${{ needs.prepare.outputs.image_tag }}"
-          docker manifest inspect \
-            "${{ env.REGISTRY }}/${{ github.repository }}-backend:${{ needs.prepare.outputs.image_tag }}" \
-            > /dev/null
-        env:
-          DOCKER_CONFIG: ${{ runner.temp }}/.docker
+          set -euo pipefail
+          for component in backend frontend; do
+            image="${REGISTRY}/${{ github.repository }}-${component}:${IMAGE_TAG}"
+            echo "Verifying ${image}"
+            docker manifest inspect "$image" > /dev/null
+          done
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -280,6 +433,29 @@ jobs:
           role-to-assume: ${{ secrets.AWS_PRODUCTION_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: gha-deploy-production-${{ github.run_id }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Promote the CI-built images into ECR
+        run: |
+          set -euo pipefail
+          for component in backend frontend; do
+            source_image="${REGISTRY}/${{ github.repository }}-${component}:${IMAGE_TAG}"
+            target_repository="${ECR_PREFIX}-${component}"
+            target_image="${{ steps.ecr.outputs.registry }}/${target_repository}:${IMAGE_TAG}"
+
+            if aws ecr describe-images \
+                 --repository-name "$target_repository" \
+                 --image-ids "imageTag=${IMAGE_TAG}" >/dev/null 2>&1; then
+              echo "already promoted  ${target_image}"
+              continue
+            fi
+
+            echo "promoting  ${source_image}  ->  ${target_image}"
+            docker buildx imagetools create --tag "$target_image" "$source_image"
+          done
 
       - name: Configure kubectl
         run: |
@@ -290,47 +466,54 @@ jobs:
       - name: Capture the current revision (for rollback)
         id: current
         run: |
-          REVISION=$(helm history urlshortener -n urlshortener -o json 2>/dev/null \
+          revision=$(helm history urlshortener -n "$NAMESPACE" -o json 2>/dev/null \
             | python3 -c "import json,sys; h=json.load(sys.stdin); print(h[-1]['revision'] if h else 0)" 2>/dev/null || echo 0)
-          echo "revision=${REVISION}" >> "$GITHUB_OUTPUT"
-          echo "Current revision: ${REVISION}"
+          echo "revision=${revision}" >> "$GITHUB_OUTPUT"
+          echo "Current revision: ${revision}"
 
       - name: Deploy
         run: |
           helm upgrade --install urlshortener "${{ env.HELM_CHART_PATH }}" \
-            --namespace urlshortener \
+            --namespace "$NAMESPACE" \
             --create-namespace \
             --values "${{ env.HELM_CHART_PATH }}/values-production.yaml" \
-            --set global.imageTag="${{ needs.prepare.outputs.image_tag }}" \
-            --set global.imageRegistry="${{ env.REGISTRY }}" \
-            --set global.imageRepository="${{ github.repository }}" \
+            --set global.imageRegistry="${{ steps.ecr.outputs.registry }}" \
+            --set global.imageTag="${IMAGE_TAG}" \
+            --set postgresql.external.host="${{ vars.DB_HOST }}" \
+            --set redis.external.host="${{ vars.REDIS_HOST }}" \
             --atomic \
             --wait \
             --timeout 15m
 
       - name: Verify the rollout
         run: |
-          kubectl --namespace urlshortener rollout status \
-            deployment/urlshortener-backend --timeout=10m
-          kubectl --namespace urlshortener rollout status \
-            deployment/urlshortener-worker --timeout=10m
-          kubectl --namespace urlshortener rollout status \
-            deployment/urlshortener-frontend --timeout=10m
+          for deployment in backend worker frontend; do
+            kubectl --namespace "$NAMESPACE" rollout status \
+              "deployment/urlshortener-${deployment}" --timeout=10m
+          done
+
+      - name: Fetch the admin API key
+        run: |
+          set -euo pipefail
+          key=$(aws secretsmanager get-secret-value \
+                  --secret-id "${{ vars.APP_SECRET_ID }}" \
+                  --query SecretString --output text \
+                | python3 -c "import json,sys; print(json.load(sys.stdin)['ADMIN_API_KEY'])")
+          echo "::add-mask::${key}"
+          echo "ADMIN_API_KEY=${key}" >> "$GITHUB_ENV"
 
       - name: Smoke test
-        env:
-          ADMIN_API_KEY: ${{ secrets.PRODUCTION_ADMIN_API_KEY }}
         run: |
           chmod +x scripts/smoke-test.sh
-          ./scripts/smoke-test.sh https://sho.rt
+          ./scripts/smoke-test.sh "${{ vars.APP_URL }}"
 
       - name: Roll back on smoke-test failure
         if: failure() && steps.current.outputs.revision != '0'
         run: |
           echo "::error::Post-deploy verification failed — rolling back to revision ${{ steps.current.outputs.revision }}"
           helm rollback urlshortener "${{ steps.current.outputs.revision }}" \
-            --namespace urlshortener --wait --timeout 10m
-          kubectl --namespace urlshortener rollout status \
+            --namespace "$NAMESPACE" --wait --timeout 10m
+          kubectl --namespace "$NAMESPACE" rollout status \
             deployment/urlshortener-backend --timeout=5m
 
       - name: Record the deployment
@@ -339,8 +522,9 @@ jobs:
           {
             echo "## Production deployment"
             echo ""
-            echo "- **Image tag:** \`${{ needs.prepare.outputs.image_tag }}\`"
+            echo "- **Image tag:** \`${IMAGE_TAG}\`"
             echo "- **Commit:** \`${{ needs.prepare.outputs.sha }}\`"
+            echo "- **URL:** ${{ vars.APP_URL }}"
             echo "- **Previous revision:** ${{ steps.current.outputs.revision }}"
             echo "- **Result:** ${{ job.status }}"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -377,9 +561,16 @@ jobs:
                         && secrets.EKS_PRODUCTION_CLUSTER_NAME
                         || secrets.EKS_STAGING_CLUSTER_NAME }}"
 
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+
       - name: Roll back to the previous revision
+        env:
+          # From the target Environment's variables, so there is one definition
+          # of "where does this environment live" rather than a copy per job.
+          NAMESPACE: ${{ vars.K8S_NAMESPACE }}
         run: |
-          NAMESPACE="${{ github.event.inputs.environment == 'production' && 'urlshortener' || 'urlshortener-staging' }}"
           echo "Current release history:"
           helm history urlshortener --namespace "$NAMESPACE"
           # `helm rollback <release> 0` targets the immediately previous revision.

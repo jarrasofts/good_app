@@ -1,79 +1,137 @@
 # =============================================================================
-# Staging overrides.
+# Staging overrides — the environment the pipeline actually deploys to.
 #
-#   helm upgrade --install urlshortener k8s/helm/urlshortener \
-#     --namespace urlshortener-staging --create-namespace \
-#     --values k8s/helm/urlshortener/values-staging.yaml \
-#     --set global.imageTag=$GITHUB_SHA
+# This file previously described an imaginary environment: an RDS host that did
+# not exist, account 123456789012, cert-manager issuers and Prometheus CRDs that
+# were never installed, and an egress CIDR of 10.0.0.0/16 for a VPC numbered
+# 10.90.0.0/16. It rendered and it linted, which is exactly the problem -- none
+# of those checks talk to a cluster. Deploying it would have taken the
+# application down.
 #
-# Staging is a *production rehearsal*: same managed dependencies, same security
-# posture, same probes. Only the scale and the sampling rate differ. A staging
-# environment that differs structurally from production tests nothing.
+# Everything here is now true of the running environment.
+#
+# WHAT IS *NOT* IN THIS FILE, AND WHY
+# -----------------------------------
+# The ECR registry, the RDS endpoint and the ElastiCache endpoint are injected
+# at deploy time from GitHub Environment variables. They contain an AWS account
+# ID and infrastructure hostnames that change every time the stack is rebuilt --
+# committing them guarantees this file is wrong the next time Terraform runs.
+# The shape of the deployment lives in git; the coordinates of one instance of
+# it do not. See .github/workflows/deploy.yml.
 # =============================================================================
 
+# Only `production` triggers the hardening validator in app/core/config.py, so
+# this is a normal, non-fatal environment that still exercises a distinct
+# configuration path from local development.
 environment: staging
 
 global:
-  imagePullPolicy: Always # tags move in staging; always re-pull
+  # The ECR repository *prefix*. The chart builds each image reference as
+  # {registry}/{repository}-{component}:{tag}, giving e.g.
+  #   865...dkr.ecr.eu-west-1.amazonaws.com/urlshortener-backend:sha-abc123
+  # which is exactly how the Terraform-managed repositories are named.
+  imageRepository: urlshortener
+
+  # IfNotPresent, deliberately. Tags are immutable content-addressed SHAs -- ECR
+  # itself rejects a re-push -- so a tag can never mean something new and
+  # re-pulling an image the node already has is pure latency on every restart.
+  imagePullPolicy: IfNotPresent
 
 config:
-  baseUrl: "https://staging.sho.rt"
-  corsOrigins: "https://staging.sho.rt"
+  baseUrl: "https://short.jarrasoft.co.uk"
+  corsOrigins: "https://short.jarrasoft.co.uk"
   logLevel: INFO
   debug: false
 
-  hstsEnabled: true
+  # Cloudflare (proxied) -> ingress-nginx -> pod. Two hops, counted from the
+  # RIGHT of X-Forwarded-For. Under-counting lets a client spoof its source IP
+  # and escape rate limiting entirely; over-counting rate-limits Cloudflare.
+  trustedProxyHops: 2
+
+  # OFF, and this is not an oversight.
+  #
+  # Cloudflare is in Flexible SSL mode: it terminates TLS and speaks plain HTTP
+  # to the origin. An HSTS header would pin browsers to https for this domain,
+  # so if the orange cloud is ever switched off the site becomes unreachable
+  # until the pin expires -- for up to max-age, with no way to recall it.
+  # Turning this on requires Full (strict) mode and a certificate at the origin.
+  hstsEnabled: false
+
   blockPrivateUrlTargets: true
 
-  rateLimitRequests: 300
-  rateLimitWriteRequests: 30
+  rateLimitRequests: 200
+  rateLimitWriteRequests: 20
 
-  otelEnabled: true
-  otelEndpoint: "http://opentelemetry-collector.observability:4318"
-  # Sample everything in staging: the traffic is low and complete traces are
-  # worth far more than the storage they cost.
-  otelSamplerRatio: 1.0
+  # No OpenTelemetry collector is deployed on this cluster. Pointing the
+  # exporter at a Service that does not resolve produces a retry loop and a
+  # steady drip of connection errors in every pod's logs.
+  otelEnabled: false
 
-# Secrets come from External Secrets Operator, which syncs them from AWS
-# Secrets Manager into a Kubernetes Secret named below.
+# Created out-of-band from AWS Secrets Manager (scripts/aws/deploy.sh), not by
+# the chart: a Helm-managed Secret would put the admin API key in the release
+# history, which is stored in a ConfigMap-like object readable by anyone with
+# `helm get` access.
 secrets:
   create: false
-  existingSecret: urlshortener-staging-secrets
+  existingSecret: urlshortener-secrets
 
+# -----------------------------------------------------------------------------
+# Scale
+#
+# These are the *measured* values for a 3-node t3.small cluster, not aspirations.
+# Raising a request here can make a pod unschedulable -- and a Pending pod after
+# `helm upgrade --atomic` means an automatic rollback, so the deploy fails
+# rather than degrades.
+# -----------------------------------------------------------------------------
 backend:
   replicaCount: 2
-  resources:
-    requests:
-      cpu: 200m
-      memory: 384Mi
-    limits:
-      memory: 768Mi
   autoscaling:
     enabled: true
     minReplicas: 2
-    maxReplicas: 8
+    maxReplicas: 6
 
 worker:
   concurrency: 4
   autoscaling:
     enabled: true
     minReplicas: 1
-    maxReplicas: 5
+    maxReplicas: 4
+  resources:
+    requests:
+      # 250m is a measurement. A prefork pool with concurrency 4 costs ~136m
+      # while completely idle (four children plus the parent). At the original
+      # 50m request that idle cost reads as 272% utilisation against a 75%
+      # target, and the HPA scales to maxReplicas on an empty queue.
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
 
 frontend:
-  replicaCount: 2
+  # One replica: nginx serving static assets is not the bottleneck, and on three
+  # small nodes the capacity is worth more to the backend.
+  replicaCount: 1
+  autoscaling:
+    enabled: false
 
+# -----------------------------------------------------------------------------
+# Ingress
+#
+# No `tls:` block and no ssl-redirect annotation, both on purpose. Cloudflare
+# terminates TLS and forwards over HTTP; an ssl-redirect here would bounce that
+# HTTP request back to https and Cloudflare would follow it into an infinite
+# redirect loop. The annotations left unset inherit the chart defaults, which is
+# what the running release uses.
+# -----------------------------------------------------------------------------
 ingress:
   enabled: true
   className: nginx
-  annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-staging
-    nginx.ingress.kubernetes.io/ssl-redirect: "true"
-    nginx.ingress.kubernetes.io/proxy-body-size: "64k"
-    nginx.ingress.kubernetes.io/limit-rps: "100"
   hosts:
-    - host: staging.sho.rt
+    - host: short.jarrasoft.co.uk
       paths:
+        # Order matters: ingress-nginx matches the longest prefix, so /api and
+        # /health must be listed as their own paths or the frontend's / would
+        # swallow them.
         - path: /api
           pathType: Prefix
           service: backend
@@ -83,16 +141,18 @@ ingress:
         - path: /
           pathType: Prefix
           service: frontend
-  tls:
-    - secretName: urlshortener-staging-tls
-      hosts:
-        - staging.sho.rt
 
-# Managed services, exactly as in production.
+# Managed services. Hosts are injected at deploy time -- see the header.
+#
+# NOTE, because this is genuinely counter-intuitive: with secrets.create=false
+# these hosts do NOT wire up the application. The pods read DATABASE_URL and
+# REDIS_URL from the pre-existing Secret, which carries credentials as well as
+# hostnames. What the values below actually do is satisfy the chart's
+# `required` guard in _helpers.tpl and populate NOTES.txt. Repointing the
+# database means updating the Secret, not this file.
 postgresql:
   enabled: false
   external:
-    host: urlshortener-staging.abcdefghijkl.eu-west-1.rds.amazonaws.com
     port: 5432
     database: urlshortener
     username: urlshortener
@@ -100,26 +160,25 @@ postgresql:
 redis:
   enabled: false
   external:
-    host: urlshortener-staging.abcdef.ng.0001.euw1.cache.amazonaws.com
     port: 6379
 
+# The Prometheus Operator is not installed on this cluster, so its CRDs do not
+# exist. A ServiceMonitor would fail the apply outright with "no matches for
+# kind ServiceMonitor" -- the metrics endpoints are still exposed and scrapeable,
+# there is simply nothing here to scrape them.
 monitoring:
   serviceMonitor:
-    enabled: true
-    labels:
-      release: kube-prometheus-stack
+    enabled: false
   prometheusRule:
-    enabled: true
-    labels:
-      release: kube-prometheus-stack
+    enabled: false
 
+# OFF, and this one is a genuine gap worth stating rather than papering over.
+#
+# The EKS vpc-cni addon on this cluster does not have network policy
+# enforcement enabled -- ENABLE_NETWORK_POLICY is rejected by the addon's
+# configuration schema for this version. Kubernetes would happily accept the
+# NetworkPolicy objects and report them as created; nothing would enforce them.
+# Creating unenforced policies is worse than creating none, because the cluster
+# then *looks* segmented.
 networkPolicy:
-  enabled: true
-  allowedEgressCIDRs:
-    # The VPC CIDR only: RDS and ElastiCache live inside it, and nothing in this
-    # application needs to reach the public internet.
-    - 10.0.0.0/16
-
-serviceAccount:
-  annotations:
-    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/urlshortener-staging
+  enabled: false

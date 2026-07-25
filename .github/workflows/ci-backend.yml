@@ -14,12 +14,11 @@
 name: CI · Backend
 
 on:
+  # NO `paths:` filter on push -- see the long note in ci-frontend.yml. In short:
+  # deploy.yml promotes one commit SHA and needs both images to exist at that
+  # tag, so every commit on a deployable branch must build both.
   push:
     branches: [main, develop]
-    paths:
-      - "backend/**"
-      - "contracts/**"
-      - ".github/workflows/ci-backend.yml"
   pull_request:
     branches: [main, develop]
     paths:

@@ -41,6 +41,19 @@ aws_region  = "eu-west-1"
 owner_team  = "platform-engineering"
 
 # -----------------------------------------------------------------------------
+# CI/CD — let GitHub Actions deploy to this cluster without a long-lived key
+# -----------------------------------------------------------------------------
+# Creates the OIDC provider, the deploy role, and (the part that is easy to
+# forget) the EKS access entry that gives that role any Kubernetes permission at
+# all. Costs nothing: IAM and access entries are free.
+github_repository = "jarrasofts/good_app"
+
+# Only `staging` exists as a real target today. `production` is listed so the
+# trust policy is ready, but the Deploy workflow will keep skipping it until the
+# production secrets are set -- which is the honest state of affairs.
+github_deploy_environments = ["staging", "production"]
+
+# -----------------------------------------------------------------------------
 # Networking — minimal but still genuinely private
 # -----------------------------------------------------------------------------
 vpc_cidr = "10.90.0.0/16"
