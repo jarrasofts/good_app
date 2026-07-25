@@ -51,9 +51,7 @@ class TestRedirect:
         response = await client.get(f"/{created_link['short_code']}")
         assert response.headers["referrer-policy"] == "no-referrer"
 
-    async def test_head_is_supported(
-        self, client: Any, created_link: dict[str, Any]
-    ) -> None:
+    async def test_head_is_supported(self, client: Any, created_link: dict[str, Any]) -> None:
         """HEAD must return the same 301 and headers as GET, with no body.
 
         FastAPI's APIRoute -- unlike Starlette's plain Route -- does not add
