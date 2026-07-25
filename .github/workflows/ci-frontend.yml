@@ -279,7 +279,7 @@ jobs:
           sbom: true
 
       - name: Scan the image
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@0.33.1
         with:
           image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
           format: sarif
@@ -290,6 +290,7 @@ jobs:
 
       - name: Upload the scan results
         uses: github/codeql-action/upload-sarif@v3
+        # Needs GitHub Advanced Security on a private repo -- see ci-backend.yml.
         if: always()
         with:
           sarif_file: trivy-frontend.sarif

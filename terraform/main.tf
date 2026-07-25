@@ -83,24 +83,24 @@ module "vpc" {
 
   # VPC flow logs to CloudWatch. The first thing an incident responder asks for
   # and the thing nobody enables until after the incident.
-  enable_flow_log                      = true
-  create_flow_log_cloudwatch_log_group = true
-  create_flow_log_cloudwatch_iam_role  = true
-  flow_log_max_aggregation_interval    = 60
+  enable_flow_log                                 = true
+  create_flow_log_cloudwatch_log_group            = true
+  create_flow_log_cloudwatch_iam_role             = true
+  flow_log_max_aggregation_interval               = 60
   flow_log_cloudwatch_log_group_retention_in_days = var.log_retention_days
 
   # Tags the AWS Load Balancer Controller looks for when deciding which subnets
   # to place an ALB/NLB in. Without them, ingress creation fails with an
   # unhelpful "could not find any suitable subnets".
   public_subnet_tags = {
-    "kubernetes.io/role/elb"                = "1"
-    "kubernetes.io/cluster/${local.name}"   = "shared"
+    "kubernetes.io/role/elb"              = "1"
+    "kubernetes.io/cluster/${local.name}" = "shared"
   }
   private_subnet_tags = {
-    "kubernetes.io/role/internal-elb"       = "1"
-    "kubernetes.io/cluster/${local.name}"   = "shared"
+    "kubernetes.io/role/internal-elb"     = "1"
+    "kubernetes.io/cluster/${local.name}" = "shared"
     # Tells the cluster autoscaler these subnets are fair game.
-    "karpenter.sh/discovery"                = local.name
+    "karpenter.sh/discovery" = local.name
   }
 
   tags = local.tags
@@ -203,8 +203,8 @@ module "eks" {
 
   # Envelope-encrypt Kubernetes Secrets in etcd with a customer-managed KMS key.
   # Without this, Secrets are only base64-encoded at rest.
-  create_kms_key            = true
-  cluster_encryption_config = { resources = ["secrets"] }
+  create_kms_key                  = true
+  cluster_encryption_config       = { resources = ["secrets"] }
   kms_key_deletion_window_in_days = 7
 
   # The IAM-to-Kubernetes bridge. `API` mode uses EKS access entries instead of
@@ -287,8 +287,8 @@ module "eks" {
 
       tags = {
         # Lets the cluster autoscaler discover and scale this group.
-        "k8s.io/cluster-autoscaler/enabled"             = "true"
-        "k8s.io/cluster-autoscaler/${local.name}"       = "owned"
+        "k8s.io/cluster-autoscaler/enabled"       = "true"
+        "k8s.io/cluster-autoscaler/${local.name}" = "owned"
       }
     }
   }
@@ -526,15 +526,15 @@ resource "aws_db_instance" "main" {
   # UTC windows placed in the quietest hours for a European audience, with the
   # maintenance window *after* the backup window so a failed patch has a fresh
   # snapshot to restore from.
-  backup_window      = "02:00-03:00"
-  maintenance_window = "sun:03:30-sun:04:30"
+  backup_window         = "02:00-03:00"
+  maintenance_window    = "sun:03:30-sun:04:30"
   copy_tags_to_snapshot = true
 
   # Minor versions are applied automatically during the maintenance window;
   # major versions never are, because they can break the application.
-  auto_minor_version_upgrade = true
+  auto_minor_version_upgrade  = true
   allow_major_version_upgrade = false
-  apply_immediately          = !local.is_production
+  apply_immediately           = !local.is_production
 
   deletion_protection = var.db_deletion_protection && var.enable_deletion_protection
   # A final snapshot is the difference between a recoverable mistake and a
@@ -615,7 +615,11 @@ resource "aws_elasticache_subnet_group" "main" {
 }
 
 resource "aws_elasticache_parameter_group" "main" {
-  name_prefix = "${local.name}-redis7-"
+  # `name`, not `name_prefix`: unlike most AWS resources, this one does not
+  # support a prefix. A fixed name also means `create_before_destroy` is not
+  # possible here (the replacement would collide with the original), which is
+  # why this resource has no lifecycle block.
+  name        = "${local.name}-redis7"
   family      = "redis7"
   description = "Parameters for ${local.name}"
 
@@ -627,10 +631,6 @@ resource "aws_elasticache_parameter_group" "main" {
   parameter {
     name  = "maxmemory-policy"
     value = "volatile-lru"
-  }
-
-  lifecycle {
-    create_before_destroy = true
   }
 
   tags = local.tags
@@ -654,8 +654,8 @@ resource "aws_elasticache_replication_group" "main" {
   automatic_failover_enabled = var.redis_automatic_failover && var.redis_num_cache_nodes > 1
   multi_az_enabled           = var.redis_automatic_failover && var.redis_num_cache_nodes > 1
 
-  subnet_group_name  = aws_elasticache_subnet_group.main.name
-  security_group_ids = [aws_security_group.redis.id]
+  subnet_group_name    = aws_elasticache_subnet_group.main.name
+  security_group_ids   = [aws_security_group.redis.id]
   parameter_group_name = aws_elasticache_parameter_group.main.name
 
   at_rest_encryption_enabled = true

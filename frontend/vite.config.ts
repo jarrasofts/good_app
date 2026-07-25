@@ -75,12 +75,30 @@ export default defineConfig(({ mode }) => ({
     coverage: {
       provider: 'v8',
       reporter: ['text', 'lcov'],
-      exclude: ['src/test/**', 'src/main.tsx', 'src/types/**', '**/*.d.ts'],
+      // `include` rather than only `exclude`: without it, v8 reports every
+      // file it loaded -- including vite.config.ts, tailwind.config.js and the
+      // test files themselves -- all at 0%, which drags the average down and
+      // makes the threshold measure the wrong thing entirely.
+      include: ['src/**/*.{ts,tsx}'],
+      exclude: [
+        'src/**/__tests__/**',
+        'src/**/*.test.{ts,tsx}',
+        'src/test/**',
+        // Entry point: a `createRoot` call with nothing to assert.
+        'src/main.tsx',
+        // Type-only modules compile to nothing.
+        'src/types/**',
+        '**/*.d.ts',
+      ],
       thresholds: {
-        lines: 70,
-        functions: 70,
-        branches: 70,
-        statements: 70,
+        // Set a few points below the measured numbers (92.5 / 92.5 / 88.9 /
+        // 92.4) so the gate catches a real regression without breaking on
+        // rounding. Ratchet these UP as coverage improves; never lower them to
+        // turn a red build green.
+        lines: 88,
+        statements: 88,
+        functions: 85,
+        branches: 88,
       },
     },
   },

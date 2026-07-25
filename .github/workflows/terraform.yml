@@ -89,6 +89,7 @@ jobs:
         run: terraform validate -no-color
 
       - name: tfsec
+        id: tfsec
         # Static analysis for the mistakes that matter: public S3 buckets,
         # unencrypted volumes, security groups open to 0.0.0.0/0.
         uses: aquasecurity/tfsec-sarif-action@v0.1.4
@@ -97,9 +98,26 @@ jobs:
           sarif_file: tfsec.sarif
         continue-on-error: true
 
+      - name: Check whether a SARIF report was produced
+        id: tfsec_report
+        # `continue-on-error` above lets the job proceed when tfsec fails, but
+        # it also means the SARIF file may not exist -- and the upload action
+        # hard-fails on a missing path ("Path does not exist"). Probe for it
+        # explicitly rather than letting a *scanner* failure fail the *build*.
+        run: |
+          if [ -f terraform/tfsec.sarif ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::tfsec produced no SARIF report; skipping the upload."
+          fi
+        working-directory: .
+
       - name: Upload the tfsec results
         uses: github/codeql-action/upload-sarif@v3
-        if: always()
+        # Code scanning uploads additionally require GitHub Advanced Security on
+        # a private repository, hence the belt-and-braces continue-on-error.
+        if: always() && steps.tfsec_report.outputs.exists == 'true'
         with:
           sarif_file: terraform/tfsec.sarif
           category: tfsec

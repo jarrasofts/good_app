@@ -91,7 +91,7 @@ output "database_secret_arn" {
     Secrets Manager ARN holding the database credentials and the assembled
     DATABASE_URL. Reference it from an ExternalSecret; never copy the value out.
   EOT
-  value = aws_secretsmanager_secret.database.arn
+  value       = aws_secretsmanager_secret.database.arn
 }
 
 # -----------------------------------------------------------------------------
@@ -130,7 +130,7 @@ output "app_secret_arn" {
 
       aws secretsmanager get-secret-value --secret-id <arn> --query SecretString --output text
   EOT
-  value = aws_secretsmanager_secret.app.arn
+  value       = aws_secretsmanager_secret.app.arn
 }
 
 # -----------------------------------------------------------------------------

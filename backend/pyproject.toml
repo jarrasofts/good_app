@@ -71,10 +71,16 @@ jsonschema = "^4.23.0"
 
 # Quality gates -- these exact tools are what CI runs, so `make lint` locally
 # reproduces the pipeline byte for byte.
-ruff = "^0.7.0"
+# EXACT pin, not a caret range. Ruff's formatter and isort behaviour change
+# between minor versions, so a range means CI can reformat-check against a
+# different version than the one the code was formatted with -- which fails
+# the build on code nobody touched. Bump this deliberately.
+ruff = "0.16.0"
 mypy = "^1.13.0"
 pip-audit = "^2.7.3"
-types-redis = "^4.6.0"
+# NOTE: no `types-redis`. redis-py ships its own `py.typed` marker; the stub
+# package is deprecated and, when both are installed, it shadows the inline
+# types and makes `Redis` a generic that mypy then demands type args for.
 
 [build-system]
 requires = ["poetry-core>=1.9.0"]

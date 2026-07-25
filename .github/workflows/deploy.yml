@@ -118,7 +118,7 @@ jobs:
       - name: Scan the rendered manifests
         # Catches a missing securityContext, a privileged container or a
         # writable root filesystem before it is applied, not after.
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@0.33.1
         with:
           scan-type: config
           scan-ref: /tmp/rendered.yaml

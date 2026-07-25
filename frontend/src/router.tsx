@@ -1,4 +1,4 @@
-import { createBrowserRouter } from 'react-router-dom';
+import { createBrowserRouter, type RouteObject } from 'react-router-dom';
 import { Layout } from '@/components/Layout';
 import { HomePage } from '@/pages/HomePage';
 import { AnalyticsPage } from '@/pages/AnalyticsPage';
@@ -19,8 +19,12 @@ import { ErrorBoundaryPage } from '@/pages/ErrorBoundaryPage';
  * Only two real routes exist here on purpose. Anything matching a short code is
  * proxied to the backend by nginx before React ever loads, so `/abc123` is a
  * server-side 301 rather than a client-side route.
+ *
+ * Exported separately from `router` so tests can mount the same table with
+ * `createMemoryRouter` and assert on real navigation. A `createBrowserRouter`
+ * instance is bound to the live history and cannot be driven from a test.
  */
-export const router = createBrowserRouter([
+export const routes: RouteObject[] = [
   {
     path: '/',
     element: <Layout />,
@@ -31,4 +35,6 @@ export const router = createBrowserRouter([
       { path: '*', element: <NotFoundPage /> },
     ],
   },
-]);
+];
+
+export const router = createBrowserRouter(routes);

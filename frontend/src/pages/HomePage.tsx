@@ -10,13 +10,17 @@ import { LinkForm } from '@/components/LinkForm';
 export function HomePage() {
   return (
     <div className="mx-auto max-w-2xl space-y-8">
-      <header className="text-center">
+      {/* A plain <div>, not a <header>. `Layout` already provides the page's
+          one `banner` landmark; a second <header> here creates a second banner
+          region, so a screen-reader user navigating by landmark finds two
+          "banner"s on one page and cannot tell which is the site header. */}
+      <div className="text-center">
         <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Shorten any link</h1>
         <p className="mt-3 text-slate-600 dark:text-slate-400">
           Paste a URL, optionally pick a memorable alias, and share the result. Every click is
           counted.
         </p>
-      </header>
+      </div>
 
       <LinkForm />
 

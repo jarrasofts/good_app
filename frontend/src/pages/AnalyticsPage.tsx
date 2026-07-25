@@ -90,7 +90,10 @@ export function AnalyticsPage() {
 
   return (
     <div className="space-y-6">
-      <header className="flex flex-wrap items-center justify-between gap-3">
+      {/* A plain <div>, not a <header>: `Layout` already owns the page's single
+          `banner` landmark, and a second one here would leave a screen-reader
+          user with two indistinguishable "banner" regions. */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Analytics</h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
@@ -112,7 +115,7 @@ export function AnalyticsPage() {
             Forget key
           </button>
         </div>
-      </header>
+      </div>
 
       {state.status === 'error' && (
         <ErrorBanner error={state.error} onRetry={() => void load(apiKey)} />
