@@ -16,6 +16,33 @@ metadata:
   name: {{ include "urlshortener.configMapName" . }}
   labels:
     {{- include "urlshortener.labels" . | nindent 4 }}
+  annotations:
+    # THIS CONFIGMAP IS A HOOK, and it has to be.
+    #
+    # The migration Job runs as a `pre-install` hook, which executes BEFORE Helm
+    # applies any regular manifest. A hook can only reference resources that
+    # already exist or are themselves earlier-weighted hooks -- so a plain
+    # ConfigMap here leaves the Job stuck in CreateContainerConfigError:
+    #
+    #     Error: configmap "urlshortener-config" not found
+    #
+    # while `helm --atomic --wait` blocks until the Job's activeDeadlineSeconds
+    # expires. (The same mistake with the ServiceAccount produced a *different*
+    # symptom -- FailedCreate with no pod at all -- which is why it is worth
+    # recognising the class rather than the individual error.)
+    #
+    # weight -10 puts it ahead of the migration Job at -5.
+    #
+    # The alternative -- duplicating these values as literals inside the Job --
+    # was rejected: it splits configuration across two places that will drift.
+    #
+    # Trade-off: a hook resource is not tracked as part of the release, so
+    # `helm uninstall` leaves it behind. That is acceptable for a ConfigMap
+    # holding no secrets, and `before-hook-creation` means the next install
+    # replaces it cleanly.
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
 data:
   ENVIRONMENT: {{ .Values.environment | quote }}
   APP_NAME: "urlshortener"
