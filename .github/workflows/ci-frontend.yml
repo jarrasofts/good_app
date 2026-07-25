@@ -231,8 +231,20 @@ jobs:
         # Catches a syntax error in nginx.conf here rather than in a
         # CrashLoopBackOff after deployment. `-t` needs the file in place, so we
         # mount it into the same image the Dockerfile uses.
+        #
+        # `--add-host backend:127.0.0.1` is required, and the reason is worth
+        # knowing: nginx resolves `upstream` hostnames at CONFIG-PARSE time, not
+        # per request. Without the entry, `nginx -t` aborts with
+        # "host not found in upstream" -- a DNS failure in the validation
+        # sandbox, not a defect in the file. The stub lets the check test what
+        # it is actually for: syntax and directive semantics.
+        #
+        # That startup-time resolution is also a real operational property: the
+        # backend Service must exist before a frontend pod starts, or nginx
+        # exits. See the long note in docker/nginx.conf.
         run: |
           docker run --rm \
+            --add-host backend:127.0.0.1 \
             -v "${{ github.workspace }}/docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
             nginxinc/nginx-unprivileged:1.27-alpine nginx -t
 
