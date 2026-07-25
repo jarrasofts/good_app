@@ -1,0 +1,22 @@
+# Grafana dashboard provisioning.
+#
+# Points Grafana at a directory of JSON dashboards on disk. Combined with the
+# read-only volume mount in docker-compose.yml, this makes dashboards
+# version-controlled artifacts: edits made in the UI are discarded on restart,
+# which is deliberate -- a dashboard someone tweaked at 3am and never saved is
+# how observability rots.
+
+apiVersion: 1
+
+providers:
+  - name: urlshortener
+    orgId: 1
+    folder: URL Shortener
+    type: file
+    disableDeletion: false
+    # Re-read the directory every 30s so `git pull` is enough to update a panel.
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

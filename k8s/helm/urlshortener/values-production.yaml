@@ -1,0 +1,198 @@
+# =============================================================================
+# Production overrides.
+#
+#   helm upgrade --install urlshortener k8s/helm/urlshortener \
+#     --namespace urlshortener --create-namespace \
+#     --values k8s/helm/urlshortener/values-production.yaml \
+#     --set global.imageTag=$RELEASE_SHA \
+#     --atomic --timeout 10m
+#
+# `--atomic` matters: it rolls the release back automatically if the new pods
+# never become ready, so a bad deploy self-heals instead of sitting half-applied.
+#
+# Note what is NOT here: any secret value. `secrets.create: false` means Helm
+# renders no Secret at all; the referenced Secret is produced by External
+# Secrets Operator from AWS Secrets Manager. Nothing sensitive is ever in this
+# file, in Git, in CI logs or in the Helm release stored in etcd.
+# =============================================================================
+
+environment: production
+
+global:
+  # Immutable, digest-pinned images. `latest` is banned: you cannot roll back to
+  # a tag whose meaning changed underneath you.
+  imagePullPolicy: IfNotPresent
+
+config:
+  baseUrl: "https://sho.rt"
+  corsOrigins: "https://sho.rt,https://www.sho.rt"
+  logLevel: INFO
+  logJson: true
+  debug: false
+
+  # Two hops in production: CloudFront, then the ingress controller. Getting
+  # this number wrong lets a client spoof X-Forwarded-For and bypass rate
+  # limiting entirely.
+  trustedProxyHops: 2
+
+  hstsEnabled: true
+  blockPrivateUrlTargets: true
+  # DNS resolution of every submitted URL. Costs latency on link creation and
+  # closes the "hostname that resolves to 169.254.169.254" SSRF bypass.
+  resolveUrlTargets: true
+
+  rateLimitRequests: 600
+  rateLimitWindowSeconds: 60
+  rateLimitWriteRequests: 60
+  rateLimitWriteWindowSeconds: 60
+
+  # Long cache TTL: links are immutable, and the hit ratio is what keeps the
+  # database out of the hot path.
+  cacheTtlSeconds: 21600 # 6h
+  negativeCacheTtlSeconds: 60
+
+  otelEnabled: true
+  otelEndpoint: "http://opentelemetry-collector.observability:4318"
+  # 5% head sampling. The collector's tail sampling then keeps 100% of errors
+  # and slow traces regardless -- see monitoring/otel-collector-config.yaml.
+  otelSamplerRatio: 0.05
+
+secrets:
+  create: false
+  existingSecret: urlshortener-production-secrets
+
+backend:
+  replicaCount: 4
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      # Still no CPU limit: CFS throttling on a latency-sensitive service causes
+      # exactly the p99 spikes the SLO forbids. The request guarantees a floor,
+      # and the HPA handles growth.
+      memory: 1Gi
+  autoscaling:
+    enabled: true
+    minReplicas: 4
+    maxReplicas: 50
+    targetCPUUtilizationPercentage: 60
+    customMetrics:
+      enabled: true
+      targetRequestsPerSecond: 150
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 3
+  topologySpreadConstraints:
+    enabled: true
+    maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    # Strict in production: a release that cannot spread across zones should
+    # not schedule at all.
+    whenUnsatisfiable: DoNotSchedule
+
+worker:
+  concurrency: 8
+  resources:
+    requests:
+      cpu: 250m
+      memory: 384Mi
+    limits:
+      memory: 768Mi
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 30
+    keda:
+      # Queue-depth scaling. CPU understates a worker's backlog because it
+      # spends its time blocked on the database.
+      enabled: true
+      listLength: 200
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+
+frontend:
+  replicaCount: 3
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 12
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "64k"
+    nginx.ingress.kubernetes.io/limit-rps: "200"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "5"
+    # ModSecurity with the OWASP core rule set at the edge.
+    nginx.ingress.kubernetes.io/enable-modsecurity: "true"
+    nginx.ingress.kubernetes.io/enable-owasp-core-rules: "true"
+  hosts:
+    - host: sho.rt
+      paths:
+        - path: /api
+          pathType: Prefix
+          service: backend
+        - path: /health
+          pathType: Prefix
+          service: backend
+        - path: /
+          pathType: Prefix
+          service: frontend
+  tls:
+    - secretName: urlshortener-production-tls
+      hosts:
+        - sho.rt
+
+# Managed services only. Backups, PITR, Multi-AZ failover and patching are the
+# provider's problem, not ours -- see terraform/ for how they are created.
+postgresql:
+  enabled: false
+  external:
+    host: urlshortener-production.abcdefghijkl.eu-west-1.rds.amazonaws.com
+    port: 5432
+    database: urlshortener
+    username: urlshortener
+
+redis:
+  enabled: false
+  external:
+    host: urlshortener-production.abcdef.ng.0001.euw1.cache.amazonaws.com
+    port: 6379
+
+migrations:
+  enabled: true
+  # Longer deadline: a production table is large enough that an index build
+  # legitimately takes minutes.
+  activeDeadlineSeconds: 1800
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+    interval: 15s
+    labels:
+      release: kube-prometheus-stack
+  prometheusRule:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+
+networkPolicy:
+  enabled: true
+  allowedEgressCIDRs:
+    - 10.0.0.0/16
+
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/urlshortener-production

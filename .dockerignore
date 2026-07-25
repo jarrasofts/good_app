@@ -1,0 +1,55 @@
+# Root build context ignore list.
+#
+# Used by the FRONTEND image, whose build context is the repository root (it
+# needs both frontend/ and docker/nginx.conf). The backend image has its own
+# context (backend/) and its own backend/.dockerignore.
+#
+# Two reasons this matters:
+#   1. Every unignored byte is uploaded to the Docker daemon on every build.
+#   2. Anything that lands in a layer stays recoverable from the image forever,
+#      even if a later layer deletes it. A leaked .env cannot be un-leaked.
+
+# --- Secrets: never, under any circumstances ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+kubeconfig
+
+# --- Not needed to build the frontend ---
+backend/
+terraform/
+k8s/
+monitoring/
+scripts/
+docs/
+contracts/
+.github/
+
+# --- Node ---
+**/node_modules/
+**/dist/
+**/coverage/
+**/.vite/
+*.tsbuildinfo
+.eslintcache
+
+# --- Python ---
+**/__pycache__/
+**/*.py[cod]
+**/.venv/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+
+# --- VCS and tooling ---
+.git/
+.gitignore
+.idea/
+.vscode/
+*.md
+!README.md
+LICENSE
+Makefile

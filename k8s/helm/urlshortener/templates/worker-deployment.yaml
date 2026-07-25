@@ -1,0 +1,134 @@
+{{- if .Values.worker.enabled }}
+{{/*
+Celery worker.
+
+A separate Deployment from the API on purpose. The two have completely different
+scaling signals (request rate vs queue depth), different failure modes and
+different resource profiles. Running them in one pod would mean scaling the
+worker every time traffic rose, and restarting the API every time a task leaked.
+
+Note: same image, different command. One image to build, scan and promote.
+*/}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-worker
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  {{- if not .Values.worker.autoscaling.enabled }}
+  replicas: {{ .Values.worker.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Workers are stateless consumers, so briefly losing one only slows the
+      # queue -- it never drops a message (acks_late re-delivers). A little
+      # unavailability during a rollout is therefore fine and rolls faster.
+      maxUnavailable: 1
+      maxSurge: 1
+
+  selector:
+    matchLabels:
+      {{- include "urlshortener.worker.selectorLabels" . | nindent 6 }}
+
+  template:
+    metadata:
+      labels:
+        {{- include "urlshortener.worker.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.secrets.create }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.worker.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "urlshortener.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+
+      # Long grace period: a worker must be allowed to finish its in-flight task.
+      # With `acks_late`, a hard kill re-delivers the message and produces a
+      # duplicate click event.
+      terminationGracePeriodSeconds: {{ .Values.worker.terminationGracePeriodSeconds }}
+
+      containers:
+        - name: worker
+          image: {{ include "urlshortener.worker.image" . }}
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+
+          command: ["./scripts/run_celery_worker.sh"]
+
+          env:
+            {{- include "urlshortener.commonEnv" . | nindent 12 }}
+            {{- include "urlshortener.downwardApiEnv" . | nindent 12 }}
+            - name: CELERY_CONCURRENCY
+              value: {{ .Values.worker.concurrency | quote }}
+            - name: OTEL_SERVICE_NAME
+              value: urlshortener-worker
+            # Celery names the worker after $HOSTNAME, which the Downward API
+            # sets to the pod name -- so `celery inspect` output maps 1:1 to pods.
+            - name: CELERY_HOSTNAME
+              value: "worker@$(POD_NAME)"
+            {{- with .Values.worker.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+
+          envFrom:
+            - configMapRef:
+                name: {{ include "urlshortener.configMapName" . }}
+
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+
+          {{- if .Values.worker.livenessProbe.enabled }}
+          # No HTTP server to probe. `celery inspect ping` round-trips through
+          # the broker to the worker's own event loop, so it detects a wedged
+          # worker that a process check would happily call healthy.
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  celery --app app.core.celery_app.celery_app inspect ping
+                  --destination worker@$POD_NAME --timeout 10
+            initialDelaySeconds: {{ .Values.worker.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.worker.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.worker.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.worker.livenessProbe.failureThreshold }}
+          {{- end }}
+
+          volumeMounts:
+            {{- include "urlshortener.tmpVolumeMounts" . | nindent 12 }}
+
+      volumes:
+        {{- include "urlshortener.tmpVolumes" . | nindent 8 }}
+
+      {{- with .Values.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

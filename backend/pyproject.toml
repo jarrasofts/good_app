@@ -1,0 +1,231 @@
+[tool.poetry]
+# `package-mode = false` tells Poetry this repository is an *application*, not a
+# distributable library. That means Poetry never tries to build/install the
+# project itself -- it only manages the dependency set. The `app` package is put
+# on the import path by the working directory (see `[tool.pytest.ini_options]`
+# and the Dockerfile `WORKDIR`).
+name = "urlshortener-backend"
+version = "1.0.0"
+description = "Production-grade URL shortener API with asynchronous click analytics."
+authors = ["Platform Engineering <platform@example.com>"]
+license = "MIT"
+package-mode = false
+
+[tool.poetry.dependencies]
+python = "^3.12"
+
+# --- Web framework -----------------------------------------------------------
+# FastAPI gives us async request handling, dependency injection and an OpenAPI
+# schema for free. `uvicorn[standard]` pulls in uvloop + httptools which roughly
+# doubles throughput compared to the pure-python event loop.
+fastapi = "^0.115.0"
+uvicorn = { extras = ["standard"], version = "^0.32.0" }
+
+# --- Validation / settings ---------------------------------------------------
+# Pydantic v2 is a Rust-backed validator; it is fast enough to sit on the hot
+# path of every request. `pydantic-settings` gives typed, validated config from
+# the environment (12-factor) instead of scattered `os.getenv` calls.
+pydantic = "^2.9.0"
+pydantic-settings = "^2.6.0"
+
+# --- Persistence -------------------------------------------------------------
+# SQLAlchemy 2.0 async ORM + asyncpg driver for the API (non-blocking), and
+# psycopg2 for the *synchronous* Celery worker and Alembic fallbacks. Keeping a
+# sync driver available is deliberate: Celery workers are pre-fork/sync, and
+# running an event loop inside a task just to write one row is wasteful.
+sqlalchemy = { extras = ["asyncio"], version = "^2.0.36" }
+asyncpg = "^0.30.0"
+psycopg2-binary = "^2.9.10"
+alembic = "^1.14.0"
+
+# --- Cache & queue -----------------------------------------------------------
+# redis-py >= 4.2 ships `redis.asyncio` (the former `aioredis` project was
+# merged upstream), so we use the maintained namespace rather than the
+# deprecated standalone `aioredis` package.
+redis = "^5.2.0"
+celery = { extras = ["redis"], version = "^5.4.0" }
+
+# --- Observability -----------------------------------------------------------
+structlog = "^24.4.0"
+prometheus-fastapi-instrumentator = "^7.0.0"
+opentelemetry-sdk = "^1.28.0"
+opentelemetry-api = "^1.28.0"
+opentelemetry-exporter-otlp-proto-http = "^1.28.0"
+opentelemetry-instrumentation-fastapi = "^0.49b0"
+opentelemetry-instrumentation-sqlalchemy = "^0.49b0"
+opentelemetry-instrumentation-redis = "^0.49b0"
+opentelemetry-instrumentation-celery = "^0.49b0"
+opentelemetry-instrumentation-logging = "^0.49b0"
+opentelemetry-instrumentation-asyncpg = "^0.49b0"
+
+[tool.poetry.group.dev.dependencies]
+# Testing
+pytest = "^8.3.0"
+pytest-asyncio = "^1.0.0"
+pytest-cov = "^6.0.0"
+pytest-mock = "^3.14.0"
+httpx = "^0.27.2"
+testcontainers = { extras = ["postgres", "redis"], version = "^4.8.2" }
+docker = "^7.1.0"
+jsonschema = "^4.23.0"
+
+# Quality gates -- these exact tools are what CI runs, so `make lint` locally
+# reproduces the pipeline byte for byte.
+ruff = "^0.7.0"
+mypy = "^1.13.0"
+pip-audit = "^2.7.3"
+types-redis = "^4.6.0"
+
+[build-system]
+requires = ["poetry-core>=1.9.0"]
+build-backend = "poetry.core.masonry.api"
+
+# =============================================================================
+# Ruff -- linter + formatter (replaces flake8/isort/black/bandit in one binary)
+# =============================================================================
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["."]
+extend-exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
+select = [
+    "E",     # pycodestyle errors
+    "W",     # pycodestyle warnings
+    "F",     # pyflakes
+    "I",     # isort (import ordering)
+    "N",     # pep8-naming
+    "UP",    # pyupgrade -- keep syntax modern for 3.12
+    "B",     # flake8-bugbear -- real bug patterns
+    "C4",    # comprehensions
+    "SIM",   # simplify
+    "ASYNC", # async antipatterns (blocking calls in coroutines)
+    "S",     # flake8-bandit -- security lint in the same pass
+    "T20",   # no stray print()
+    "RUF",   # ruff-specific
+]
+ignore = [
+    "E501",  # line length is enforced by the formatter, not the linter
+    "B008",  # FastAPI's `Depends()` in defaults is idiomatic, not a bug
+    "S104",  # binding 0.0.0.0 is correct inside a container
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests legitimately use `assert`, hardcoded credentials and magic values.
+"app/tests/**/*.py" = ["S101", "S105", "S106", "S311", "ASYNC"]
+"alembic/**/*.py" = ["N999", "S"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+
+[tool.ruff.format]
+quote-style = "double"
+docstring-code-format = true
+
+# =============================================================================
+# mypy -- static typing. We run in (near) strict mode; the ORM and third-party
+# instrumentation libraries are the only places where we relax.
+# =============================================================================
+[tool.mypy]
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+strict = true
+warn_unreachable = true
+warn_return_any = true
+disallow_untyped_defs = true
+disallow_any_generics = true
+show_error_codes = true
+pretty = true
+exclude = ["alembic/versions/.*", "\\.venv"]
+
+[[tool.mypy.overrides]]
+# These packages ship no (or incomplete) type stubs. Silencing here is far
+# better than sprinkling `# type: ignore` through our own source.
+module = [
+    "celery.*",
+    "kombu.*",
+    "testcontainers.*",
+    "docker.*",
+    "prometheus_fastapi_instrumentator.*",
+    "opentelemetry.*",
+    "jsonschema.*",
+]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Celery's decorators (`@app.task`, `@signal.connect`) are untyped, so under
+# `disallow_untyped_decorators` every task and signal handler is reported as
+# "untyped". Relaxing the rule for this one module is far better than five
+# `# type: ignore` comments that would also mask real errors.
+module = "app.core.celery_app"
+disallow_untyped_decorators = false
+
+[[tool.mypy.overrides]]
+module = "app.tests.*"
+# Test fixtures are dynamically typed by nature; requiring full annotations
+# there produces noise without catching real defects.
+disallow_untyped_defs = false
+disallow_untyped_decorators = false
+
+# =============================================================================
+# pytest
+# =============================================================================
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["app/tests"]
+# `pythonpath = ["."]` makes `import app...` work without installing the project
+# (remember: package-mode = false).
+pythonpath = ["."]
+# asyncio_mode="auto" removes the need to decorate every async test.
+asyncio_mode = "auto"
+# Session-scoped loop for BOTH fixtures and tests. The API, the SQLAlchemy pool
+# and the Redis pool all bind their connections to the loop that created them; a
+# per-test loop makes those connections unusable ("attached to a different
+# loop") and forces the whole stack to be rebuilt per test. One loop for the
+# session mirrors production and keeps the suite fast.
+#
+# Set here rather than with a per-module `pytestmark = pytest.mark.asyncio(...)`:
+# a module-level mark is also applied to the *synchronous* tests in that module,
+# which pytest-asyncio (rightly) warns about -- and `filterwarnings = error`
+# turns that warning into a failure.
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+    "--cov=app",
+    "--cov-report=term-missing:skip-covered",
+    "--cov-report=xml",
+]
+markers = [
+    "integration: tests that require Docker (PostgreSQL + Redis testcontainers)",
+    "contract: consumer-driven contract tests for the public API",
+    "performance: performance smoke assertions (the real load test is k6)",
+]
+filterwarnings = [
+    # Warnings from *our* code are bugs and fail the build...
+    "error",
+    # ...but the ecosystem (docker-py, kombu, testcontainers, asyncpg teardown)
+    # emits deprecation noise we cannot fix from here.
+    "ignore::DeprecationWarning",
+    "ignore::PendingDeprecationWarning",
+    "ignore::ResourceWarning",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["app"]
+omit = ["app/tests/*", "app/__init__.py"]
+
+[tool.coverage.report]
+# Fail the build if coverage regresses. 85% is a pragmatic bar: high enough to
+# force tests on new code, low enough not to encourage assertion-free padding.
+fail_under = 85
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "@overload",
+]

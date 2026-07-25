@@ -1,0 +1,238 @@
+# =============================================================================
+# Prometheus alerting rules.
+#
+# Principles applied here:
+#
+# * **Alert on symptoms, not causes.** "Users are getting 500s" pages someone;
+#   "CPU is at 80%" does not. Cause-level signals are recorded but only warn.
+# * **Every alert is actionable.** Each one carries a `runbook_url` pointing at
+#   the exact section of docs/runbook.md. An alert with no documented response
+#   is an alert people learn to ignore.
+# * **`for` durations are deliberate.** They filter transient blips; too short
+#   and you page on a single slow scrape, too long and you find out from users.
+# * **Thresholds match the SLOs** declared in
+#   backend/app/tests/test_performance.py (there is a test that checks this).
+# =============================================================================
+
+groups:
+  # ==========================================================================
+  # Availability & errors -- these page.
+  # ==========================================================================
+  - name: urlshortener.availability
+    interval: 15s
+    rules:
+      - alert: UrlShortenerApiDown
+        expr: up{job="urlshortener-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: urlshortener
+        annotations:
+          summary: "API instance {{ $labels.instance }} is not responding to scrapes"
+          description: >-
+            Prometheus has not been able to scrape {{ $labels.instance }} for 1
+            minute. Either the pod is down or /metrics is wedged.
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#api-is-down"
+
+      - alert: UrlShortenerHigh5xxRate
+        # Ratio of 5xx to all requests. `clamp_min` on the denominator prevents
+        # a divide-by-zero producing NaN during idle periods, which would make
+        # the alert flap.
+        expr: |
+          sum(rate(http_requests_total{job="urlshortener-api",status=~"5.."}[5m]))
+            /
+          clamp_min(sum(rate(http_requests_total{job="urlshortener-api"}[5m])), 0.001)
+            > 0.01
+        for: 5m
+        labels:
+          severity: critical
+          service: urlshortener
+        annotations:
+          summary: "5xx error rate above 1% ({{ $value | humanizePercentage }})"
+          description: >-
+            More than 1% of requests are failing with a server error over the
+            last 5 minutes. This is the error-budget-burning alert.
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#elevated-5xx-rate"
+
+      - alert: UrlShortenerP95LatencyHigh
+        # 0.2s == the 200ms p95 SLO. `histogram_quantile` over the native
+        # buckets exposed by prometheus-fastapi-instrumentator.
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket{job="urlshortener-api"}[5m]))
+          ) > 0.2
+        for: 10m
+        labels:
+          severity: warning
+          service: urlshortener
+        annotations:
+          summary: "p95 latency above the 200ms SLO ({{ $value | humanizeDuration }})"
+          description: >-
+            The 95th percentile request duration has exceeded 200ms for 10
+            minutes. Check the cache hit ratio first -- a cache miss storm is
+            the most common cause.
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#latency-regression"
+
+      - alert: UrlShortenerP99LatencyHigh
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le) (rate(http_request_duration_seconds_bucket{job="urlshortener-api"}[5m]))
+          ) > 0.5
+        for: 10m
+        labels:
+          severity: warning
+          service: urlshortener
+        annotations:
+          summary: "p99 latency above 500ms ({{ $value | humanizeDuration }})"
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#latency-regression"
+
+  # ==========================================================================
+  # Cache health -- the leading indicator for this workload.
+  # ==========================================================================
+  - name: urlshortener.cache
+    interval: 15s
+    rules:
+      - alert: UrlShortenerCacheHitRateLow
+        # The redirect path is designed around an ~95%+ hit ratio. Below 80%
+        # the database is taking traffic it was never sized for, and latency
+        # degradation follows within minutes -- so this fires *before* the
+        # latency alert does.
+        expr: |
+          sum(rate(urlshortener_cache_operations_total{result="hit"}[10m]))
+            /
+          clamp_min(sum(rate(urlshortener_cache_operations_total{operation="lookup"}[10m])), 0.001)
+            < 0.80
+        for: 10m
+        labels:
+          severity: warning
+          service: urlshortener
+        annotations:
+          summary: "Cache hit ratio below 80% ({{ $value | humanizePercentage }})"
+          description: >-
+            Redis is serving fewer than 80% of short-code lookups. Likely causes:
+            Redis was restarted or flushed (cold cache -- self-heals), the TTL is
+            too short, an eviction storm, or a scanner generating unique misses.
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#cache-hit-rate-drop"
+
+      - alert: UrlShortenerCacheErrors
+        expr: rate(urlshortener_cache_operations_total{result="error"}[5m]) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          service: urlshortener
+        annotations:
+          summary: "Redis errors on the cache path ({{ $value | printf \"%.2f\" }}/s)"
+          description: >-
+            The application is failing open past Redis. Redirects still work but
+            every one hits PostgreSQL.
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#redis-outage"
+
+      - alert: UrlShortenerRateLimiterFailingOpen
+        # Silent degradation: the limiter still allows every request, so nothing
+        # looks broken until an abusive client finds you.
+        expr: rate(urlshortener_rate_limit_decisions_total{decision="failed_open"}[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: urlshortener
+        annotations:
+          summary: "Rate limiter is failing open -- Redis is unreachable"
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#redis-outage"
+
+  # ==========================================================================
+  # Async pipeline
+  # ==========================================================================
+  - name: urlshortener.workers
+    interval: 15s
+    rules:
+      - alert: UrlShortenerClickEventsDropped
+        expr: rate(urlshortener_click_events_dispatched_total{status="failed"}[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          service: urlshortener
+        annotations:
+          summary: "Click events are failing to reach the broker"
+          description: >-
+            Redirects are unaffected (dispatch is best-effort by design) but
+            analytics are being lost. Check the Redis broker database (db 1).
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#click-events-not-appearing"
+
+      - alert: UrlShortenerShortCodeCollisions
+        # A steady collision rate means the random keyspace is saturating.
+        # It is not user-visible (we retry) until the retries run out.
+        expr: rate(urlshortener_short_code_collisions_total[30m]) > 0.05
+        for: 30m
+        labels:
+          severity: info
+          service: urlshortener
+        annotations:
+          summary: "Short-code collisions are rising -- consider a longer code"
+          description: >-
+            Increase SHORT_CODE_LENGTH. Existing codes are unaffected; only
+            newly generated ones get longer.
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#short-code-keyspace-saturation"
+
+      - alert: UrlShortenerCodeGenerationExhausted
+        expr: rate(urlshortener_link_creation_failures_total{reason="collision_exhausted"}[5m]) > 0
+        for: 2m
+        labels:
+          severity: critical
+          service: urlshortener
+        annotations:
+          summary: "Link creation is failing -- cannot allocate a unique short code"
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#short-code-keyspace-saturation"
+
+  # ==========================================================================
+  # Dependencies
+  # ==========================================================================
+  - name: urlshortener.dependencies
+    interval: 15s
+    rules:
+      - alert: UrlShortenerDependencyDown
+        expr: urlshortener_dependency_up == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: urlshortener
+        annotations:
+          summary: "Dependency {{ $labels.dependency }} is failing readiness probes"
+          description: >-
+            Pods reporting this are being removed from the Service endpoints. If
+            every replica reports it, the outage is in the dependency itself.
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#dependency-outage"
+
+      - alert: UrlShortenerHighTrafficSpike
+        # Not a failure -- an early warning. Ten times the normal rate usually
+        # means either a viral link or a scanner, and both want a human to look.
+        expr: |
+          sum(rate(urlshortener_redirects_total[5m]))
+            >
+          10 * sum(rate(urlshortener_redirects_total[1h] offset 1h))
+        for: 10m
+        labels:
+          severity: info
+          service: urlshortener
+        annotations:
+          summary: "Redirect traffic is 10x the previous hour"
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#traffic-spike"
+
+      - alert: UrlShortener404Storm
+        # A high miss ratio with high volume is short-code enumeration.
+        expr: |
+          sum(rate(urlshortener_redirects_total{outcome="miss"}[5m]))
+            /
+          clamp_min(sum(rate(urlshortener_redirects_total[5m])), 0.001)
+            > 0.5
+        for: 15m
+        labels:
+          severity: warning
+          service: urlshortener
+        annotations:
+          summary: "More than half of redirect lookups are misses -- possible enumeration"
+          description: >-
+            Negative caching absorbs most of the database load, but sustained
+            scanning is worth blocking at the edge.
+          runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#short-code-enumeration"

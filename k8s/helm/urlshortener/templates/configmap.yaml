@@ -1,0 +1,59 @@
+{{/*
+Non-secret configuration.
+
+Everything here is safe to read with `kubectl get configmap -o yaml`. Anything
+that is not goes in the Secret. The split is not cosmetic: ConfigMaps show up in
+`kubectl describe`, in GitOps diffs and in cluster backups.
+
+A checksum of this file is annotated onto every Deployment
+(`checksum/config`), which is what makes a config-only change actually restart
+the pods -- without it, `helm upgrade` changes the ConfigMap and nothing
+reloads it.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "urlshortener.configMapName" . }}
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+data:
+  ENVIRONMENT: {{ .Values.environment | quote }}
+  APP_NAME: "urlshortener"
+  DEBUG: {{ .Values.config.debug | quote }}
+  LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  LOG_JSON: {{ .Values.config.logJson | quote }}
+
+  BASE_URL: {{ .Values.config.baseUrl | quote }}
+  CORS_ORIGINS: {{ .Values.config.corsOrigins | quote }}
+  TRUSTED_PROXY_HOPS: {{ .Values.config.trustedProxyHops | quote }}
+
+  HSTS_ENABLED: {{ .Values.config.hstsEnabled | quote }}
+  BLOCK_PRIVATE_URL_TARGETS: {{ .Values.config.blockPrivateUrlTargets | quote }}
+  RESOLVE_URL_TARGETS: {{ .Values.config.resolveUrlTargets | quote }}
+
+  RATE_LIMIT_ENABLED: {{ .Values.config.rateLimitEnabled | quote }}
+  RATE_LIMIT_REQUESTS: {{ .Values.config.rateLimitRequests | quote }}
+  RATE_LIMIT_WINDOW_SECONDS: {{ .Values.config.rateLimitWindowSeconds | quote }}
+  RATE_LIMIT_WRITE_REQUESTS: {{ .Values.config.rateLimitWriteRequests | quote }}
+  RATE_LIMIT_WRITE_WINDOW_SECONDS: {{ .Values.config.rateLimitWriteWindowSeconds | quote }}
+
+  CACHE_TTL_SECONDS: {{ .Values.config.cacheTtlSeconds | quote }}
+  NEGATIVE_CACHE_TTL_SECONDS: {{ .Values.config.negativeCacheTtlSeconds | quote }}
+  SHORT_CODE_LENGTH: {{ .Values.config.shortCodeLength | quote }}
+  REDIRECT_CACHE_MAX_AGE_SECONDS: {{ .Values.config.redirectCacheMaxAgeSeconds | quote }}
+
+  ANALYTICS_WINDOW_HOURS: {{ .Values.config.analyticsWindowHours | quote }}
+  ANALYTICS_TOP_N: {{ .Values.config.analyticsTopN | quote }}
+
+  METRICS_ENABLED: {{ .Values.config.metricsEnabled | quote }}
+  OTEL_ENABLED: {{ .Values.config.otelEnabled | quote }}
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.config.otelEndpoint | quote }}
+  OTEL_TRACES_SAMPLER_RATIO: {{ .Values.config.otelSamplerRatio | quote }}
+
+  # One uvicorn worker per pod: Kubernetes is the process manager, and a single
+  # process keeps the Prometheus client registry out of multiprocess mode.
+  WEB_CONCURRENCY: {{ .Values.backend.webConcurrency | quote }}
+
+  # The API never runs migrations: with N replicas they would race. The Helm
+  # pre-upgrade Job owns that (templates/migration-job.yaml).
+  RUN_MIGRATIONS: "false"

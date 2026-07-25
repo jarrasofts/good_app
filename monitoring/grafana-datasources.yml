@@ -1,0 +1,37 @@
+# Grafana datasource provisioning.
+#
+# Provisioned as code rather than clicked in the UI: a datasource created by
+# hand disappears the moment the Grafana volume is recreated, and its UID is
+# random -- which silently breaks every dashboard that references it.
+#
+# The UID is pinned to `prometheus` so grafana-dashboard.json can reference it
+# deterministically across environments.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    # Must not be shorter than Prometheus' scrape_interval, or the graphs show
+    # gaps where no sample exists yet.
+    jsonData:
+      timeInterval: 15s
+      httpMethod: POST
+      # Enables the "exemplars" links from a histogram bucket straight to the
+      # trace that produced it -- the fastest path from "p99 is bad" to "here is
+      # a slow request".
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: jaeger
+    editable: false
+
+  - name: Jaeger
+    type: jaeger
+    uid: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    editable: false

@@ -1,0 +1,510 @@
+# =============================================================================
+# Default values.
+#
+# These defaults target a *development / review* cluster: small resources, the
+# in-cluster PostgreSQL and Redis enabled, no TLS. Staging and production
+# override them (values-staging.yaml / values-production.yaml) and, crucially,
+# point at managed RDS/ElastiCache instead of the StatefulSets here.
+#
+# Read the comments before changing a number -- most of them encode a
+# hard-learned constraint rather than a preference.
+# =============================================================================
+
+nameOverride: ""
+fullnameOverride: ""
+
+# -----------------------------------------------------------------------------
+# Global
+# -----------------------------------------------------------------------------
+global:
+  imageRegistry: ghcr.io
+  imageRepository: example-org/urlshortener
+  # Overridden per-deploy by CI with the immutable image digest/SHA tag. Never
+  # `latest` outside local dev: `latest` makes a rollback meaningless because
+  # you cannot say what you are rolling back *to*.
+  imageTag: "1.0.0"
+  imagePullPolicy: IfNotPresent
+  imagePullSecrets: []
+
+environment: development
+
+# -----------------------------------------------------------------------------
+# Application configuration (rendered into a ConfigMap)
+# -----------------------------------------------------------------------------
+config:
+  # Public origin. Must match the ingress host, or the short URLs handed to
+  # users will point somewhere that does not resolve.
+  baseUrl: "http://urlshortener.local"
+  logLevel: INFO
+  logJson: true
+  debug: false
+
+  corsOrigins: "http://urlshortener.local"
+  # One hop = the ingress controller. Increase only if you add another proxy
+  # (a CDN, a service mesh gateway); over-counting lets clients spoof their IP
+  # and escape rate limiting.
+  trustedProxyHops: 1
+
+  hstsEnabled: false
+  blockPrivateUrlTargets: true
+  # Resolve every submitted hostname before accepting it. Closes the
+  # "evil.example.com has an A record for 127.0.0.1" SSRF bypass, at the cost
+  # of a DNS lookup per link creation. On in production, off by default.
+  resolveUrlTargets: false
+
+  rateLimitEnabled: true
+  rateLimitRequests: 200
+  rateLimitWindowSeconds: 60
+  rateLimitWriteRequests: 20
+  rateLimitWriteWindowSeconds: 60
+
+  cacheTtlSeconds: 3600
+  negativeCacheTtlSeconds: 30
+  shortCodeLength: 7
+  redirectCacheMaxAgeSeconds: 300
+
+  analyticsWindowHours: 24
+  analyticsTopN: 10
+
+  metricsEnabled: true
+  otelEnabled: false
+  otelEndpoint: "http://opentelemetry-collector.observability:4318"
+  otelSamplerRatio: 0.1
+
+# -----------------------------------------------------------------------------
+# Secrets
+#
+# `create: true` renders a Secret from the values below -- acceptable for a dev
+# cluster, NEVER for production: the values would sit in your shell history, in
+# CI logs and in the Helm release stored in etcd.
+#
+# Production sets `create: false` and `existingSecret: <name>`, with the Secret
+# itself managed by External Secrets Operator / Sealed Secrets / the AWS Secrets
+# Manager CSI driver. See values-production.yaml.
+#
+# An `existingSecret` MUST contain all six of these keys (see the
+# `urlshortener.commonEnv` helper — a missing key makes the pods fail to start
+# with `CreateContainerConfigError`, which is a confusing way to learn this):
+#
+#   DATABASE_URL           postgresql+asyncpg://user:pass@host:5432/db
+#   REDIS_URL              rediss://:token@host:6379/0
+#   CELERY_BROKER_URL      rediss://:token@host:6379/1
+#   CELERY_RESULT_BACKEND  rediss://:token@host:6379/2
+#   ADMIN_API_KEY          openssl rand -base64 48
+#   IP_HASH_SALT           openssl rand -base64 32
+#
+# `terraform output app_secret_arn` points at a Secrets Manager entry that
+# already has exactly these keys.
+# -----------------------------------------------------------------------------
+secrets:
+  create: true
+  existingSecret: ""
+  data:
+    adminApiKey: "change-me-in-production"
+    ipHashSalt: "change-me-in-production"
+    databaseUrl: ""  # empty -> built from the in-cluster postgres values
+    redisUrl: ""     # empty -> built from the in-cluster redis values
+
+# -----------------------------------------------------------------------------
+# Backend (API)
+# -----------------------------------------------------------------------------
+backend:
+  enabled: true
+  image:
+    repository: backend
+    tag: ""  # falls back to global.imageTag
+
+  # Ignored when autoscaling.enabled is true (the HPA owns the replica count;
+  # setting both makes Helm and the HPA fight over it on every upgrade).
+  replicaCount: 2
+
+  service:
+    type: ClusterIP
+    port: 8000
+    annotations: {}
+
+  # A second Service with a fixed, short name. The frontend image has
+  # `upstream backend { server backend:8000; }` compiled into its nginx config
+  # (see docker/nginx.conf), so this alias is what makes the short-code redirect
+  # path work in Kubernetes as well as in Compose. Full rationale in
+  # templates/backend-alias-service.yaml.
+  aliasService:
+    enabled: true
+    name: backend
+
+  # Requests are what the scheduler packs against; limits are the kill line.
+  #
+  # CPU limit is deliberately absent. CFS throttling on a latency-sensitive
+  # service produces exactly the tail-latency spikes we are trying to avoid,
+  # and the request already guarantees a floor. Memory *does* have a limit,
+  # because memory is incompressible -- a leak must kill one pod, not the node.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+    # Requests-per-second scaling via the Prometheus Adapter. Far more
+    # responsive than CPU for an I/O-bound service, whose CPU barely moves while
+    # its latency doubles.
+    customMetrics:
+      enabled: false
+      targetRequestsPerSecond: 100
+    behavior:
+      scaleUp:
+        # React fast to load: a redirect service's traffic is spiky.
+        stabilizationWindowSeconds: 30
+        policies:
+          - type: Percent
+            value: 100
+            periodSeconds: 30
+      scaleDown:
+        # Scale down slowly. Aggressive scale-down causes flapping, and each
+        # new pod starts with a cold connection pool.
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Percent
+            value: 25
+            periodSeconds: 60
+
+  podDisruptionBudget:
+    enabled: true
+    # `minAvailable` rather than `maxUnavailable`: it keeps meaning the right
+    # thing when the HPA changes the replica count underneath it.
+    minAvailable: 1
+
+  # Probe tuning:
+  #   startup   -- generous, covers a slow cold start without a fast liveness
+  #                probe killing the pod during boot.
+  #   liveness  -- /health/live, no dependencies. A Redis outage must never
+  #                cause a cluster-wide restart storm.
+  #   readiness -- /health/ready, checks dependencies, so a pod that cannot
+  #                reach the database is removed from Service endpoints and
+  #                rejoins on its own.
+  probes:
+    startup:
+      path: /health/live
+      initialDelaySeconds: 5
+      periodSeconds: 3
+      failureThreshold: 20
+      timeoutSeconds: 2
+    liveness:
+      path: /health/live
+      periodSeconds: 10
+      failureThreshold: 3
+      timeoutSeconds: 3
+    readiness:
+      path: /health/ready
+      periodSeconds: 5
+      failureThreshold: 3
+      successThreshold: 1
+      timeoutSeconds: 3
+
+  # Must exceed uvicorn's --timeout-graceful-shutdown (20s) so in-flight
+  # requests finish before SIGKILL.
+  terminationGracePeriodSeconds: 30
+
+  # A preStop sleep gives kube-proxy / the ingress time to stop sending new
+  # connections *before* the process starts shutting down. Without it you get a
+  # burst of 502s on every rollout -- the single most common cause of "the
+  # deploy caused errors".
+  preStopSleepSeconds: 5
+
+  webConcurrency: 1
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints:
+    enabled: true
+    # Spread replicas across zones. `ScheduleAnyway` rather than `DoNotSchedule`
+    # so a single-zone cluster still schedules.
+    maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+
+  extraEnv: []
+  podAnnotations: {}
+
+# -----------------------------------------------------------------------------
+# Celery worker
+# -----------------------------------------------------------------------------
+worker:
+  enabled: true
+  image:
+    repository: backend  # same image, different command
+    tag: ""
+
+  replicaCount: 2
+  concurrency: 4
+
+  # Workers are bursty and CPU-light; a smaller request packs them densely.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 192Mi
+    limits:
+      memory: 384Mi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 75
+    # Ideal metric: Redis queue depth via KEDA. CPU is a poor proxy for "there
+    # is a backlog" -- a worker waiting on the database looks idle.
+    keda:
+      enabled: false
+      listLength: 100
+
+  # A worker exposes no HTTP server, so there is nothing to probe over HTTP.
+  # `celery inspect ping` asks the worker itself and catches a wedged process
+  # that a PID check would call healthy.
+  livenessProbe:
+    enabled: true
+    initialDelaySeconds: 60
+    periodSeconds: 60
+    timeoutSeconds: 15
+    failureThreshold: 3
+
+  # Long: a worker must finish its in-flight task, and acks_late means an
+  # abrupt kill re-delivers it (a duplicate click event).
+  terminationGracePeriodSeconds: 60
+
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+  podAnnotations: {}
+
+# -----------------------------------------------------------------------------
+# Frontend
+# -----------------------------------------------------------------------------
+frontend:
+  enabled: true
+  image:
+    repository: frontend
+    tag: ""
+
+  replicaCount: 2
+
+  service:
+    type: ClusterIP
+    port: 8080
+
+  # Static files from nginx: tiny and predictable.
+  resources:
+    requests:
+      cpu: 20m
+      memory: 48Mi
+    limits:
+      memory: 128Mi
+
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 80
+
+  probes:
+    liveness:
+      path: /healthz
+      periodSeconds: 10
+      failureThreshold: 3
+    readiness:
+      path: /healthz
+      periodSeconds: 5
+      failureThreshold: 3
+
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# -----------------------------------------------------------------------------
+# Ingress
+# -----------------------------------------------------------------------------
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    # Redirects are cheap; the ingress can afford a short timeout, which stops a
+    # slow backend from holding client connections open.
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "5"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "30"
+    nginx.ingress.kubernetes.io/proxy-body-size: "64k"
+    # Coarse edge limiting in front of the application's precise limiter.
+    nginx.ingress.kubernetes.io/limit-rps: "50"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "3"
+    # cert-manager issues the TLS certificate; uncomment with a real issuer.
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: urlshortener.local
+      paths:
+        # Order matters here exactly as it does in nginx.conf: the API prefix
+        # must be matched before the frontend's catch-all.
+        - path: /api
+          pathType: Prefix
+          service: backend
+        - path: /health
+          pathType: Prefix
+          service: backend
+        # Everything else -- the SPA *and* the short-code redirects. The
+        # frontend's own nginx (docker/nginx.conf) decides which of those a
+        # given path is, using the same regex rules.
+        - path: /
+          pathType: Prefix
+          service: frontend
+  tls: []
+  # - secretName: urlshortener-tls
+  #   hosts: [urlshortener.example.com]
+
+# -----------------------------------------------------------------------------
+# Service account & pod security
+# -----------------------------------------------------------------------------
+serviceAccount:
+  create: true
+  name: ""
+  # For IRSA on EKS:
+  # eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/urlshortener
+  annotations: {}
+  # No Kubernetes API calls are made, so the token is pure risk.
+  automountServiceAccountToken: false
+
+# Enforces the "restricted" Pod Security Standard. Every field here is a
+# concrete containment measure, not a checkbox.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 10001
+  capabilities:
+    drop: ["ALL"]
+
+# -----------------------------------------------------------------------------
+# Migrations
+#
+# A Helm hook Job that runs once per release, BEFORE the new pods roll out.
+# This is why the API containers have RUN_MIGRATIONS=false: with N replicas,
+# per-pod migrations race each other.
+# -----------------------------------------------------------------------------
+migrations:
+  enabled: true
+  # `backoffLimit: 3` then give up -- a failing migration should block the
+  # release loudly, not retry forever.
+  backoffLimit: 3
+  activeDeadlineSeconds: 600
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+# -----------------------------------------------------------------------------
+# In-cluster PostgreSQL (development only)
+# -----------------------------------------------------------------------------
+postgresql:
+  # A single-replica StatefulSet with no backups, no failover and no PITR. Fine
+  # for a review environment, unacceptable for production -- use RDS.
+  enabled: true
+  image: postgres:16-alpine
+  auth:
+    username: urlshortener
+    password: urlshortener
+    database: urlshortener
+  service:
+    port: 5432
+  persistence:
+    enabled: true
+    size: 8Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+  # External connection details, used when `enabled: false`.
+  external:
+    host: ""
+    port: 5432
+    database: urlshortener
+    username: urlshortener
+
+# -----------------------------------------------------------------------------
+# In-cluster Redis (development only)
+# -----------------------------------------------------------------------------
+redis:
+  enabled: true
+  image: redis:7-alpine
+  service:
+    port: 6379
+  persistence:
+    enabled: true
+    size: 4Gi
+    storageClass: ""
+  # `volatile-lru`, never `allkeys-lru`: the Celery broker lives in the same
+  # instance and its queues carry no TTL. `allkeys-lru` would evict queued
+  # click events under memory pressure.
+  maxmemory: 512mb
+  maxmemoryPolicy: volatile-lru
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 768Mi
+  external:
+    host: ""
+    port: 6379
+
+# -----------------------------------------------------------------------------
+# Observability
+# -----------------------------------------------------------------------------
+monitoring:
+  # Requires the Prometheus Operator CRDs.
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    scrapeTimeout: 10s
+    labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
+
+# -----------------------------------------------------------------------------
+# Network policy
+#
+# Default-deny plus explicit allows. Without this, a compromised frontend pod
+# can reach the database directly -- flat pod networking is the default in most
+# clusters and is rarely what anyone actually wants.
+# -----------------------------------------------------------------------------
+networkPolicy:
+  enabled: false
+  # CIDRs the backend is allowed to egress to. Restricting this is what stops a
+  # compromised pod from exfiltrating data to the internet.
+  allowedEgressCIDRs:
+    - 0.0.0.0/0

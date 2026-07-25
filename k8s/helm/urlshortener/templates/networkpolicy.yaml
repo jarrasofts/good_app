@@ -1,0 +1,185 @@
+{{- if .Values.networkPolicy.enabled }}
+{{/*
+NetworkPolicies -- default deny, then explicit allows.
+
+Kubernetes pod networking is flat by default: any pod can reach any other pod,
+in any namespace. That means a compromised frontend container can connect
+straight to PostgreSQL. These policies close that.
+
+The pattern is always the same, and the ORDER OF READING matters:
+
+  1. A default-deny policy that selects every pod and permits nothing.
+  2. Narrow allow policies that re-open exactly the required paths.
+
+Policies are additive (union), so an allow rule anywhere re-opens that path --
+there is no "deny" that overrides an "allow". Getting the default-deny in place
+first is what makes the rest meaningful.
+
+Requires a CNI that enforces NetworkPolicy (Calico, Cilium, AWS VPC CNI with
+policy enforcement enabled). On a CNI that ignores them, these objects apply
+cleanly and do nothing -- a dangerous false sense of security worth verifying.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-default-deny
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+spec:
+  # Empty selector = every pod in the namespace.
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  # No rules at all: nothing in, nothing out.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-dns
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    # Without this every pod fails to resolve *any* name, including its own
+    # database Service. The single most common way a default-deny policy
+    # "mysteriously breaks everything".
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-backend
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "urlshortener.backend.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # From the ingress controller (public traffic) ...
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8000
+    # ... and from the frontend pods, which proxy /api and the redirects.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "urlshortener.frontend.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8000
+    # ... and from Prometheus, for /metrics.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8000
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: postgresql
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+    {{- range .Values.networkPolicy.allowedEgressCIDRs }}
+    # External egress. Narrow this in production: an unrestricted 0.0.0.0/0
+    # egress is how a compromised pod exfiltrates your database.
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+            except:
+              # Block the cloud metadata endpoint regardless. It is the single
+              # highest-value SSRF target in any cloud environment -- it hands
+              # out IAM credentials to anything that can reach it.
+              - 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6379
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-worker
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "urlshortener.worker.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  # No ingress rules: nothing should ever connect *to* a worker.
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: postgresql
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-frontend
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "urlshortener.frontend.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # The frontend talks to the API and to nothing else. Notably it has NO
+    # route to PostgreSQL or Redis -- which is the whole point of this file.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "urlshortener.backend.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8000
+{{- end }}

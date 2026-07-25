@@ -1,0 +1,84 @@
+{{- if and .Values.worker.enabled .Values.worker.autoscaling.enabled (not .Values.worker.autoscaling.keda.enabled) }}
+{{/*
+Worker autoscaling.
+
+CPU-based scaling is a compromise, and the comment is worth more than the YAML:
+a Celery worker blocked on a database INSERT consumes almost no CPU, so CPU
+utilisation *understates* the backlog. The correct signal is queue depth.
+
+With KEDA installed (`worker.autoscaling.keda.enabled: true`) this HPA is
+replaced by the ScaledObject below, which scales on the actual length of the
+Redis list backing the `clicks` queue -- including scale-to-zero when idle.
+*/}}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-worker
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "urlshortener.fullname" . }}-worker
+  minReplicas: {{ .Values.worker.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.worker.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.worker.autoscaling.targetCPUUtilizationPercentage }}
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 60
+    scaleDown:
+      # Very conservative: a worker that is terminated mid-task re-queues it
+      # (acks_late), so churn directly costs duplicate work.
+      stabilizationWindowSeconds: 600
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+{{- end }}
+
+{{- if and .Values.worker.enabled .Values.worker.autoscaling.keda.enabled }}
+---
+{{/*
+KEDA ScaledObject -- the better answer.
+
+Scales on the number of messages waiting in the `clicks` list in Redis db 1,
+which is the direct measure of "is the worker keeping up". Also supports
+scale-to-zero, so an idle environment costs nothing.
+*/}}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-worker
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  scaleTargetRef:
+    name: {{ include "urlshortener.fullname" . }}-worker
+  minReplicaCount: {{ .Values.worker.autoscaling.minReplicas }}
+  maxReplicaCount: {{ .Values.worker.autoscaling.maxReplicas }}
+  pollingInterval: 15
+  # Do not tear the last pod down the instant the queue empties; a bursty
+  # workload would then pay a cold start on every burst.
+  cooldownPeriod: 300
+  triggers:
+    - type: redis
+      metadata:
+        addressFromEnv: REDIS_HOST_PORT
+        listName: clicks
+        listLength: {{ .Values.worker.autoscaling.keda.listLength | quote }}
+        databaseIndex: "1"
+        enableTLS: "false"
+{{- end }}

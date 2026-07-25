@@ -1,0 +1,365 @@
+# =============================================================================
+# Backend CI.
+#
+# Pipeline shape (fast feedback first, expensive gates last):
+#
+#   lint  ──┐
+#   types ──┼──> test ──> build ──> (push on main)
+#   audit ──┘
+#
+# lint/types/audit run in parallel and finish in under a minute, so a formatting
+# mistake fails in 40 seconds instead of after a 6-minute container build.
+# =============================================================================
+
+name: CI · Backend
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - "backend/**"
+      - "contracts/**"
+      - ".github/workflows/ci-backend.yml"
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - "backend/**"
+      - "contracts/**"
+      - ".github/workflows/ci-backend.yml"
+  # Manual runs, for re-testing a dependency bump without an empty commit.
+  workflow_dispatch:
+
+# Cancel superseded runs on the same branch. Without this, pushing three times
+# in a minute burns three full pipelines and the first two are already obsolete.
+concurrency:
+  group: ci-backend-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege at the top level; individual jobs widen it only where needed.
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  POETRY_VERSION: "1.8.5"
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}-backend
+
+defaults:
+  run:
+    working-directory: backend
+
+jobs:
+  # ===========================================================================
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Poetry
+        run: pipx install poetry==${{ env.POETRY_VERSION }}
+
+      - name: Cache the virtualenv
+        uses: actions/cache@v4
+        with:
+          path: backend/.venv
+          # Keyed on the lock file: a dependency change invalidates the cache,
+          # a source change does not.
+          key: venv-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('backend/poetry.lock', 'backend/pyproject.toml') }}
+
+      - name: Install dependencies
+        run: |
+          poetry config virtualenvs.in-project true
+          poetry install --no-interaction --no-root
+
+      - name: ruff check
+        # GitHub annotations put the errors inline on the PR diff.
+        run: poetry run ruff check --output-format=github .
+
+      - name: ruff format --check
+        run: poetry run ruff format --check .
+
+  # ===========================================================================
+  typecheck:
+    name: Type check (mypy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - run: pipx install poetry==${{ env.POETRY_VERSION }}
+
+      - uses: actions/cache@v4
+        with:
+          path: backend/.venv
+          key: venv-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('backend/poetry.lock', 'backend/pyproject.toml') }}
+
+      - name: Install dependencies
+        run: |
+          poetry config virtualenvs.in-project true
+          poetry install --no-interaction --no-root
+
+      - name: mypy
+        run: poetry run mypy app
+
+  # ===========================================================================
+  security:
+    name: Dependency & code security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # to upload SARIF to the Security tab
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - run: pipx install poetry==${{ env.POETRY_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          poetry config virtualenvs.in-project true
+          poetry install --no-interaction --no-root
+
+      - name: pip-audit (known CVEs in dependencies)
+        # Audits the *resolved* environment, so it sees transitive dependencies
+        # that a manifest-only scan would miss.
+        run: poetry run pip-audit --strict --desc
+        # Advisories appear faster than fixes do. A finding must be visible
+        # immediately without blocking every unrelated PR; the scheduled
+        # security workflow is what enforces remediation.
+        continue-on-error: true
+
+      - name: Bandit-equivalent security lint (ruff S rules)
+        # The `S` ruleset is Bandit reimplemented in ruff, so it runs in the
+        # same pass as the rest of the linting -- no second tool to maintain.
+        run: poetry run ruff check --select S --output-format=github .
+
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: backend
+          format: sarif
+          output: trivy-backend-fs.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true # no action possible on an unfixed CVE
+
+      - name: Upload SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: backend/trivy-backend-fs.sarif
+          category: trivy-backend-fs
+
+  # ===========================================================================
+  test:
+    name: Tests (pytest + testcontainers)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - run: pipx install poetry==${{ env.POETRY_VERSION }}
+
+      - uses: actions/cache@v4
+        with:
+          path: backend/.venv
+          key: venv-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('backend/poetry.lock', 'backend/pyproject.toml') }}
+
+      - name: Install dependencies
+        run: |
+          poetry config virtualenvs.in-project true
+          poetry install --no-interaction --no-root
+
+      - name: Pre-pull the test container images
+        # Pulling inside the test run counts against the per-test timeout and
+        # makes a slow registry look like a flaky test.
+        run: |
+          docker pull postgres:16-alpine
+          docker pull redis:7-alpine
+
+      - name: Run the test suite
+        env:
+          # Reuse containers between test sessions in the same job.
+          TESTCONTAINERS_RYUK_DISABLED: "false"
+        run: |
+          poetry run pytest \
+            --junitxml=junit.xml \
+            -v
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        if: always()
+        with:
+          files: backend/coverage.xml
+          flags: backend
+          token: ${{ secrets.CODECOV_TOKEN }}
+        continue-on-error: true
+
+      - name: Publish the test report
+        uses: mikepenz/action-junit-report@v4
+        if: always()
+        with:
+          report_paths: backend/junit.xml
+          check_name: Backend test results
+
+      - name: Verify the OpenAPI schema still generates
+        # A schema that fails to generate breaks the frontend's types and the
+        # contract test, and it is otherwise only noticed at runtime.
+        run: |
+          poetry run python -c "
+          import json
+          from app.main import create_app
+          schema = create_app().openapi()
+          assert '/api/links' in schema['paths'], 'links endpoint missing from the schema'
+          assert '/api/analytics' in schema['paths'], 'analytics endpoint missing from the schema'
+          print(json.dumps(schema)[:200])
+          "
+        env:
+          ENVIRONMENT: test
+          ADMIN_API_KEY: ci-schema-generation-key
+
+  # ===========================================================================
+  build:
+    name: Build & scan the image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # Only build once the code is known good. Building in parallel with the
+    # tests would be faster but wastes runner minutes on every failing PR.
+    needs: [lint, typecheck, test]
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+      id-token: write # for keyless signing with cosign
+    outputs:
+      image-digest: ${{ steps.build.outputs.digest }}
+      image-tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr.io
+        # Never on a PR from a fork: the token would be exposed to untrusted code.
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive image tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          target: runtime
+          # On a PR the image is built but not pushed: we want the build to be
+          # verified without publishing an artifact for unmerged code.
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            BUILD_DATE=${{ github.event.repository.updated_at }}
+            VERSION=${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # An SBOM and provenance attestation: supply-chain requirements, and
+          # the only way to answer "are we affected by CVE-X?" without rebuilding.
+          provenance: true
+          sbom: true
+
+      - name: Scan the image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+          format: sarif
+          output: trivy-image.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+        continue-on-error: true
+
+      - name: Upload the image scan
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: backend/trivy-image.sarif
+          category: trivy-backend-image
+        continue-on-error: true
+
+      - name: Sign the image (keyless cosign)
+        if: github.event_name != 'pull_request'
+        # Keyless signing binds the signature to this workflow's OIDC identity,
+        # so a verifier can prove the image came from this repo and this
+        # workflow -- no private key to store or rotate.
+        run: |
+          curl -sSfL https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-amd64 -o /usr/local/bin/cosign
+          chmod +x /usr/local/bin/cosign
+          cosign sign --yes "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        continue-on-error: true
+
+  # ===========================================================================
+  summary:
+    name: CI summary
+    runs-on: ubuntu-24.04
+    needs: [lint, typecheck, security, test, build]
+    if: always()
+    steps:
+      - name: Report
+        run: |
+          {
+            echo "## Backend CI"
+            echo ""
+            echo "| Stage | Result |"
+            echo "|-------|--------|"
+            echo "| Lint | ${{ needs.lint.result }} |"
+            echo "| Types | ${{ needs.typecheck.result }} |"
+            echo "| Security | ${{ needs.security.result }} |"
+            echo "| Tests | ${{ needs.test.result }} |"
+            echo "| Build | ${{ needs.build.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail if a required stage failed
+        # `needs.*.result` is 'skipped' for jobs that did not run; only an
+        # actual failure should fail the summary.
+        if: contains(needs.*.result, 'failure')
+        run: exit 1

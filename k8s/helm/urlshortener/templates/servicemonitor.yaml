@@ -1,0 +1,122 @@
+{{- if and .Values.monitoring.serviceMonitor.enabled .Values.backend.enabled }}
+{{/*
+ServiceMonitor (Prometheus Operator CRD).
+
+Preferred over the pod annotations because it is declarative, versioned with the
+application, and survives a Prometheus restart -- annotation-based discovery
+depends on the scrape config in the Prometheus deployment, which lives somewhere
+else entirely and is easy to forget when adding a service.
+
+`selector` targets the *Service*, not the pods: the Operator then discovers
+every endpoint behind it, so scaling up automatically adds scrape targets.
+*/}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "urlshortener.fullname" . }}
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "urlshortener.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: backend
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+      scheme: http
+      relabelings:
+        # Carry the pod name through as a label so a single misbehaving replica
+        # is identifiable in a graph rather than averaged away.
+        - sourceLabels: [__meta_kubernetes_pod_name]
+          targetLabel: pod
+        - sourceLabels: [__meta_kubernetes_namespace]
+          targetLabel: namespace
+        - targetLabel: service
+          replacement: urlshortener
+      metricRelabelings:
+        # Python GC histograms: high cardinality, zero diagnostic value.
+        - sourceLabels: [__name__]
+          regex: "python_gc_.*"
+          action: drop
+{{- end }}
+
+{{- if .Values.monitoring.prometheusRule.enabled }}
+---
+{{/*
+PrometheusRule.
+
+The alert definitions live in monitoring/alerting-rules.yml for the Compose
+setup; this is the abbreviated Kubernetes-native copy of the ones that page.
+Keeping both means the same failure is caught wherever the service runs.
+*/}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "urlshortener.fullname" . }}
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: urlshortener.rules
+      rules:
+        - alert: UrlShortenerHigh5xxRate
+          expr: |
+            sum(rate(http_requests_total{status=~"5..",namespace="{{ .Release.Namespace }}"}[5m]))
+              /
+            clamp_min(sum(rate(http_requests_total{namespace="{{ .Release.Namespace }}"}[5m])), 0.001)
+              > 0.01
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "5xx error rate above 1%"
+            runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#elevated-5xx-rate"
+
+        - alert: UrlShortenerP95LatencyHigh
+          expr: |
+            histogram_quantile(
+              0.95,
+              sum by (le) (rate(http_request_duration_seconds_bucket{namespace="{{ .Release.Namespace }}"}[5m]))
+            ) > 0.2
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "p95 latency above the 200ms SLO"
+            runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#latency-regression"
+
+        - alert: UrlShortenerCacheHitRateLow
+          expr: |
+            sum(rate(urlshortener_cache_operations_total{result="hit",namespace="{{ .Release.Namespace }}"}[10m]))
+              /
+            clamp_min(sum(rate(urlshortener_cache_operations_total{operation="lookup",namespace="{{ .Release.Namespace }}"}[10m])), 0.001)
+              < 0.80
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Cache hit ratio below 80%"
+            runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#cache-hit-rate-drop"
+
+        - alert: UrlShortenerPodCrashLooping
+          expr: |
+            rate(kube_pod_container_status_restarts_total{namespace="{{ .Release.Namespace }}"}[15m]) * 60 * 15 > 3
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Pod {{`{{ $labels.pod }}`}} is crash-looping"
+            runbook_url: "https://github.com/example-org/urlshortener/blob/main/docs/runbook.md#pod-crash-loop"
+{{- end }}

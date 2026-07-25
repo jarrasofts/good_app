@@ -1,0 +1,110 @@
+# =============================================================================
+# OpenTelemetry Collector configuration.
+#
+# Why run a collector at all rather than exporting straight to Jaeger/Tempo?
+#
+# * **Decoupling.** The application knows one endpoint. Swapping Jaeger for
+#   Tempo, Honeycomb or Datadog is a collector config change, not a redeploy of
+#   every service.
+# * **Buffering and retry.** The collector absorbs a backend outage; the
+#   application's in-process exporter would simply drop spans.
+# * **Scrubbing.** PII and secrets can be removed in one place (see the
+#   `attributes` processor) instead of being trusted to every service.
+# =============================================================================
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+        # The app exports over HTTP (no grpcio dependency); CORS is only needed
+        # if a browser ever sends spans directly.
+        cors:
+          allowed_origins:
+            - http://localhost:8080
+            - http://localhost:5173
+
+processors:
+  # Batching is mandatory in production: it turns one export per span into one
+  # export per batch, which is the difference between a working pipeline and a
+  # collector that spends all its CPU on TLS handshakes.
+  batch:
+    timeout: 5s
+    send_batch_size: 512
+    send_batch_max_size: 1024
+
+  # Hard memory ceiling. Without it, a traffic spike makes the collector OOM
+  # and take its buffered spans with it; with it, the collector sheds load and
+  # keeps running.
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 75
+    spike_limit_percentage: 20
+
+  # Scrub anything that should never leave the cluster in a span attribute.
+  attributes/scrub:
+    actions:
+      - key: http.request.header.x-api-key
+        action: delete
+      - key: http.request.header.authorization
+        action: delete
+      - key: http.request.header.cookie
+        action: delete
+      - key: db.statement.parameters
+        action: delete
+
+  # Tail sampling: keep every error and every slow trace, sample the boring
+  # successful ones. Far better than head sampling, which throws away the
+  # interesting traces at exactly the same rate as the uninteresting ones.
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    expected_new_traces_per_sec: 1000
+    policies:
+      - name: errors
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: slow
+        type: latency
+        latency: { threshold_ms: 200 }
+      - name: baseline
+        type: probabilistic
+        probabilistic: { sampling_percentage: 10 }
+
+exporters:
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true # in-cluster, plaintext; use TLS across a network boundary
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+    sending_queue:
+      enabled: true
+      queue_size: 5000
+
+  # Uncomment for local troubleshooting of the pipeline itself.
+  # debug:
+  #   verbosity: detailed
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  pprof:
+    endpoint: 0.0.0.0:1777
+
+service:
+  extensions: [health_check, pprof]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      # Order matters: memory_limiter first (shed load before doing work),
+      # scrubbing before sampling, batching last.
+      processors: [memory_limiter, attributes/scrub, tail_sampling, batch]
+      exporters: [otlp/jaeger]
+  telemetry:
+    logs:
+      level: info

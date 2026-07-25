@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    /* Config files (vite.config.ts) run in Node, not the browser, so they need
+       a separate project with Node globals available. */
+    "composite": true,
+    "skipLibCheck": true,
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowSyntheticDefaultImports": true,
+    "resolveJsonModule": true,
+    "strict": true,
+    "types": ["node"],
+
+    /* `composite` requires declaration emit, so `noEmit` is illegal here
+       (TS6310). Emit declarations only, into a scratch directory that is
+       already gitignored — nothing consumes them, they exist purely to satisfy
+       the project-reference contract. */
+    "emitDeclarationOnly": true,
+    "declaration": true,
+    "outDir": "./node_modules/.tmp/tsconfig-node"
+  },
+  "include": ["vite.config.ts"]
+}

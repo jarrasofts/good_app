@@ -1,0 +1,50 @@
+# Keep the build context small and secret-free.
+#
+# Two reasons this file matters more than it looks:
+#   1. Every byte here is uploaded to the daemon on every build.
+#   2. Anything copied in with `COPY . .` ends up in a layer -- a `.env` that
+#      leaks this way is recoverable from the image forever, even if a later
+#      layer deletes it.
+
+# Secrets -- never, under any circumstances
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Tests are not needed at runtime and pull in dev-only imports.
+app/tests/
+
+# Local tooling
+.git/
+.github/
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# Docs and non-code assets
+*.md
+!README.md
+docs/

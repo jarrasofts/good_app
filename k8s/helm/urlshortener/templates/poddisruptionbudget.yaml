@@ -1,0 +1,47 @@
+{{/*
+PodDisruptionBudgets.
+
+A PDB constrains *voluntary* disruptions -- node drains, cluster upgrades,
+`kubectl drain` during an autoscaler scale-down. Without one, draining a node
+can take every replica of a service down simultaneously, which is how a routine
+cluster upgrade becomes an outage.
+
+It does NOT protect against involuntary disruption (a node dying); that is what
+`topologySpreadConstraints` in the Deployment is for.
+
+`minAvailable: 1` rather than `maxUnavailable`: it keeps meaning the right thing
+when the HPA changes the replica count underneath it.
+*/}}
+{{- if and .Values.backend.enabled .Values.backend.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-backend
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend
+spec:
+  minAvailable: {{ .Values.backend.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "urlshortener.backend.selectorLabels" . | nindent 6 }}
+{{- end }}
+
+{{- if and .Values.worker.enabled .Values.worker.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-worker
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  # `maxUnavailable` for the worker: losing a consumer only slows the queue, it
+  # never drops a message (acks_late re-delivers), so draining nodes quickly is
+  # worth more here than keeping a strict floor.
+  maxUnavailable: {{ .Values.worker.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "urlshortener.worker.selectorLabels" . | nindent 6 }}
+{{- end }}

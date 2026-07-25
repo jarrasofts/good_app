@@ -1,0 +1,82 @@
+{{- if and .Values.backend.enabled .Values.backend.autoscaling.enabled }}
+{{/*
+Horizontal Pod Autoscaler for the API.
+
+Two notes that matter more than the numbers:
+
+1. **`behavior` is not optional in practice.** The default scale-down
+   stabilisation is 300s but the default scale-up is immediate and unbounded,
+   which for a spiky redirect workload means sawtoothing. Explicit asymmetric
+   policies -- fast up, slow down -- are what make autoscaling calm.
+
+2. **CPU is a lagging indicator for an I/O-bound service.** A pod waiting on
+   PostgreSQL shows low CPU while its latency doubles. That is why
+   `customMetrics` (requests per second, via the Prometheus Adapter) is
+   available and recommended once the adapter is installed.
+*/}}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-backend
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "urlshortener.fullname" . }}-backend
+
+  minReplicas: {{ .Values.backend.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.backend.autoscaling.maxReplicas }}
+
+  metrics:
+    {{- if .Values.backend.autoscaling.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          # Utilisation is relative to the *request*, not the limit. With a
+          # 100m request, 70% means 70m -- which is why the request must be set
+          # to something realistic or the HPA is scaling against noise.
+          averageUtilization: {{ .Values.backend.autoscaling.targetCPUUtilizationPercentage }}
+    {{- end }}
+
+    {{- if .Values.backend.autoscaling.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.backend.autoscaling.targetMemoryUtilizationPercentage }}
+    {{- end }}
+
+    {{- if .Values.backend.autoscaling.customMetrics.enabled }}
+    # Requests per second per pod. Requires the Prometheus Adapter to expose
+    # `http_requests_per_second` as a custom metric.
+    - type: Pods
+      pods:
+        metric:
+          name: http_requests_per_second
+        target:
+          type: AverageValue
+          averageValue: {{ .Values.backend.autoscaling.customMetrics.targetRequestsPerSecond | quote }}
+    {{- end }}
+
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: {{ .Values.backend.autoscaling.behavior.scaleUp.stabilizationWindowSeconds }}
+      # `Max` of the policies: take the most aggressive one that applies.
+      selectPolicy: Max
+      policies:
+        {{- toYaml .Values.backend.autoscaling.behavior.scaleUp.policies | nindent 8 }}
+    scaleDown:
+      # A long window here is the single most effective anti-flapping setting:
+      # the HPA uses the *highest* recommendation from the window, so a brief
+      # traffic dip cannot trigger a scale-down that immediately reverses.
+      stabilizationWindowSeconds: {{ .Values.backend.autoscaling.behavior.scaleDown.stabilizationWindowSeconds }}
+      selectPolicy: Min
+      policies:
+        {{- toYaml .Values.backend.autoscaling.behavior.scaleDown.policies | nindent 8 }}
+{{- end }}

@@ -1,0 +1,169 @@
+{{- if .Values.backend.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-backend
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend
+spec:
+  {{- if not .Values.backend.autoscaling.enabled }}
+  # Omitted entirely when the HPA is on: if Helm also managed `replicas`, every
+  # `helm upgrade` would reset the count the HPA had just computed, producing a
+  # scale-down/scale-up flap on every deploy.
+  replicas: {{ .Values.backend.replicaCount }}
+  {{- end }}
+
+  # Keep enough history to roll back a couple of bad deploys, not so much that
+  # `kubectl get rs` becomes unreadable.
+  revisionHistoryLimit: 5
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Zero unavailable + surge 1: capacity never dips below the current
+      # replica count during a rollout, so a deploy under load cannot cause the
+      # brown-out it is supposed to avoid.
+      maxUnavailable: 0
+      maxSurge: 1
+
+  selector:
+    matchLabels:
+      {{- include "urlshortener.backend.selectorLabels" . | nindent 6 }}
+
+  template:
+    metadata:
+      labels:
+        {{- include "urlshortener.backend.selectorLabels" . | nindent 8 }}
+      annotations:
+        # These checksums are what make a ConfigMap/Secret change actually take
+        # effect: they alter the pod template, which triggers a rolling restart.
+        # Without them the ConfigMap updates and the running pods keep the old
+        # values indefinitely.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.secrets.create }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+        {{- with .Values.backend.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "urlshortener.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+
+      # Must exceed uvicorn's --timeout-graceful-shutdown plus the preStop sleep.
+      terminationGracePeriodSeconds: {{ .Values.backend.terminationGracePeriodSeconds }}
+
+      {{- if .Values.backend.topologySpreadConstraints.enabled }}
+      topologySpreadConstraints:
+        # Spread replicas across zones so losing one AZ does not take the whole
+        # service with it.
+        - maxSkew: {{ .Values.backend.topologySpreadConstraints.maxSkew }}
+          topologyKey: {{ .Values.backend.topologySpreadConstraints.topologyKey }}
+          whenUnsatisfiable: {{ .Values.backend.topologySpreadConstraints.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "urlshortener.backend.selectorLabels" . | nindent 14 }}
+      {{- end }}
+
+      containers:
+        - name: backend
+          image: {{ include "urlshortener.backend.image" . }}
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+
+          env:
+            {{- include "urlshortener.commonEnv" . | nindent 12 }}
+            {{- include "urlshortener.downwardApiEnv" . | nindent 12 }}
+            - name: OTEL_SERVICE_NAME
+              value: urlshortener-api
+            {{- with .Values.backend.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+
+          envFrom:
+            # Bulk-load the non-secret settings. Anything already set above via
+            # `env` wins, which is how per-component overrides work.
+            - configMapRef:
+                name: {{ include "urlshortener.configMapName" . }}
+
+          resources:
+            {{- toYaml .Values.backend.resources | nindent 12 }}
+
+          # Startup probe first: it suppresses liveness and readiness until the
+          # app is up, so a slow cold start cannot be mistaken for a hang.
+          startupProbe:
+            httpGet:
+              path: {{ .Values.backend.probes.startup.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.backend.probes.startup.initialDelaySeconds }}
+            periodSeconds: {{ .Values.backend.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.backend.probes.startup.failureThreshold }}
+            timeoutSeconds: {{ .Values.backend.probes.startup.timeoutSeconds }}
+
+          # Liveness touches NO dependency. If it did, a Redis outage would
+          # restart every healthy API pod and turn a degradation into an outage.
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.backend.probes.liveness.path }}
+              port: http
+            periodSeconds: {{ .Values.backend.probes.liveness.periodSeconds }}
+            failureThreshold: {{ .Values.backend.probes.liveness.failureThreshold }}
+            timeoutSeconds: {{ .Values.backend.probes.liveness.timeoutSeconds }}
+
+          # Readiness DOES check dependencies, so an unhealthy pod is removed
+          # from the Service endpoints and rejoins automatically once it recovers.
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.backend.probes.readiness.path }}
+              port: http
+            periodSeconds: {{ .Values.backend.probes.readiness.periodSeconds }}
+            failureThreshold: {{ .Values.backend.probes.readiness.failureThreshold }}
+            successThreshold: {{ .Values.backend.probes.readiness.successThreshold }}
+            timeoutSeconds: {{ .Values.backend.probes.readiness.timeoutSeconds }}
+
+          lifecycle:
+            preStop:
+              exec:
+                # Endpoint removal is eventually consistent: kube-proxy and the
+                # ingress can keep sending traffic for a second or two after the
+                # pod is marked Terminating. Sleeping here before uvicorn starts
+                # shutting down is what removes the 502 burst from every rollout.
+                command: ["sleep", "{{ .Values.backend.preStopSleepSeconds }}"]
+
+          volumeMounts:
+            {{- include "urlshortener.tmpVolumeMounts" . | nindent 12 }}
+
+      volumes:
+        {{- include "urlshortener.tmpVolumes" . | nindent 8 }}
+
+      {{- with .Values.backend.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.backend.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.backend.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

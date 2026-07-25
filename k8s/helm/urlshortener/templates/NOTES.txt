@@ -1,0 +1,111 @@
+{{ .Chart.Name }} {{ .Chart.AppVersion }} has been deployed as release "{{ .Release.Name }}"
+in namespace "{{ .Release.Namespace }}".
+
+================================================================================
+ GETTING IN
+================================================================================
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+  {{ if $.Values.ingress.tls }}https{{ else }}http{{ end }}://{{ .host }}
+{{- end }}
+
+  DNS must point at your ingress controller. Find its address with:
+
+    kubectl get svc -n ingress-nginx ingress-nginx-controller
+{{- else }}
+  No ingress is enabled. Port-forward instead:
+
+    kubectl --namespace {{ .Release.Namespace }} port-forward \
+      svc/{{ include "urlshortener.fullname" . }}-frontend 8080:{{ .Values.frontend.service.port }}
+
+  Then open http://localhost:8080
+{{- end }}
+
+================================================================================
+ VERIFY THE DEPLOYMENT
+================================================================================
+  1. Every pod ready:
+
+     kubectl --namespace {{ .Release.Namespace }} get pods \
+       -l app.kubernetes.io/instance={{ .Release.Name }}
+
+  2. Migrations applied (the hook Job runs before the rollout):
+
+     kubectl --namespace {{ .Release.Namespace }} logs \
+       job/{{ include "urlshortener.fullname" . }}-migrate-{{ .Release.Revision }}
+
+  3. The API is ready (checks PostgreSQL and Redis):
+
+     kubectl --namespace {{ .Release.Namespace }} exec deploy/{{ include "urlshortener.fullname" . }}-backend -- \
+       python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health/ready').read().decode())"
+
+  4. End-to-end smoke test:
+{{- $host := "localhost:8080" }}
+{{- if and .Values.ingress.enabled .Values.ingress.hosts }}
+{{- $host = (first .Values.ingress.hosts).host }}
+{{- end }}
+
+     scripts/smoke-test.sh https://{{ $host }}
+
+================================================================================
+ CONFIGURATION IN EFFECT
+================================================================================
+  Environment ......... {{ .Values.environment }}
+  Base URL ............ {{ .Values.config.baseUrl }}
+  Backend replicas .... {{ if .Values.backend.autoscaling.enabled }}{{ .Values.backend.autoscaling.minReplicas }}-{{ .Values.backend.autoscaling.maxReplicas }} (HPA){{ else }}{{ .Values.backend.replicaCount }} (fixed){{ end }}
+  Worker replicas ..... {{ if .Values.worker.autoscaling.enabled }}{{ .Values.worker.autoscaling.minReplicas }}-{{ .Values.worker.autoscaling.maxReplicas }} (HPA){{ else }}{{ .Values.worker.replicaCount }} (fixed){{ end }}
+  PostgreSQL .......... {{ if .Values.postgresql.enabled }}in-cluster StatefulSet{{ else }}external ({{ .Values.postgresql.external.host }}){{ end }}
+  Redis ............... {{ if .Values.redis.enabled }}in-cluster StatefulSet{{ else }}external ({{ .Values.redis.external.host }}){{ end }}
+  Rate limiting ....... {{ if .Values.config.rateLimitEnabled }}on ({{ .Values.config.rateLimitRequests }}/{{ .Values.config.rateLimitWindowSeconds }}s read, {{ .Values.config.rateLimitWriteRequests }}/{{ .Values.config.rateLimitWriteWindowSeconds }}s write){{ else }}OFF{{ end }}
+  Tracing ............. {{ if .Values.config.otelEnabled }}on -> {{ .Values.config.otelEndpoint }}{{ else }}off{{ end }}
+  NetworkPolicy ....... {{ if .Values.networkPolicy.enabled }}enforced{{ else }}NOT enforced{{ end }}
+
+================================================================================
+{{- if .Values.postgresql.enabled }}
+
+  !! WARNING: in-cluster PostgreSQL is enabled.
+
+     Single replica, no backups, no point-in-time recovery, no failover. It is
+     intended for development and review environments only. Production should
+     use RDS -- see terraform/ -- with:
+
+       --set postgresql.enabled=false \
+       --set postgresql.external.host=<rds-endpoint>
+{{- end }}
+{{- if .Values.redis.enabled }}
+
+  !! WARNING: in-cluster Redis is enabled.
+
+     Single node, no Sentinel, no failover. Production should use ElastiCache:
+
+       --set redis.enabled=false \
+       --set redis.external.host=<elasticache-endpoint>
+{{- end }}
+{{- if .Values.secrets.create }}
+
+  !! WARNING: secrets are being rendered by Helm from values.
+
+     Those values end up in your shell history, in CI logs, and (base64, not
+     encrypted) in the Helm release stored in etcd. For production use
+     External Secrets Operator or Sealed Secrets and set:
+
+       --set secrets.create=false \
+       --set secrets.existingSecret=<name>
+{{- end }}
+{{- if eq .Values.secrets.data.adminApiKey "change-me-in-production" }}
+
+  !! CRITICAL: ADMIN_API_KEY is still the placeholder value.
+
+     The analytics endpoint is effectively unprotected. Generate a real key:
+
+       openssl rand -base64 48
+{{- end }}
+{{- if not .Values.networkPolicy.enabled }}
+
+  !  NOTE: NetworkPolicy is disabled, so any pod in the cluster can reach the
+     database directly. Enable it with --set networkPolicy.enabled=true
+     (requires a CNI that enforces policy: Calico, Cilium, ...).
+{{- end }}
+
+  Runbook: docs/runbook.md
+  Rollback: helm rollback {{ .Release.Name }} {{ sub .Release.Revision 1 }} -n {{ .Release.Namespace }}

@@ -1,0 +1,115 @@
+# =============================================================================
+# Prometheus configuration.
+#
+# Two deployment shapes are covered:
+#   * Docker Compose  -- static targets (the services below).
+#   * Kubernetes      -- the commented `kubernetes_sd_configs` block, or (better)
+#                        a ServiceMonitor CR if you run the Prometheus Operator.
+#                        The Helm chart ships one: k8s/helm/.../servicemonitor.yaml
+# =============================================================================
+
+global:
+  # 15s is the sweet spot for an HTTP service: fast enough that a one-minute
+  # incident is visible in four data points, slow enough not to dominate the
+  # application's own CPU with scrape handling.
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  # Rules are cheap; evaluating them at the scrape interval keeps alert latency
+  # equal to the data latency.
+  evaluation_interval: 15s
+
+  # Attached to every series and to every alert, so a single Alertmanager or
+  # a federated Prometheus can tell environments apart.
+  external_labels:
+    cluster: local
+    environment: ${ENVIRONMENT:-local}
+
+rule_files:
+  - /etc/prometheus/alerting-rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            # Not started by the default Compose profile; an unreachable
+            # Alertmanager is logged and retried, it does not break scraping.
+            - alertmanager:9093
+
+scrape_configs:
+  # -------------------------------------------------------------------------
+  # The API. `prometheus-fastapi-instrumentator` exposes /metrics.
+  # -------------------------------------------------------------------------
+  - job_name: urlshortener-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["backend:8000"]
+        labels:
+          service: urlshortener
+          component: api
+    metric_relabel_configs:
+      # Drop the Python GC histograms. They are per-generation, high
+      # cardinality, and nobody has ever debugged an incident with them.
+      - source_labels: [__name__]
+        regex: "python_gc_.*"
+        action: drop
+
+  # -------------------------------------------------------------------------
+  # Prometheus scraping itself -- the canary that proves scraping works at all.
+  # -------------------------------------------------------------------------
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # -------------------------------------------------------------------------
+  # PostgreSQL and Redis exporters.
+  #
+  # Not started by the default Compose profile. Add them with:
+  #   prometheus-community/postgres-exporter
+  #   oliver006/redis_exporter
+  # `honor_labels: false` (the default) keeps the job/instance labels we set.
+  # -------------------------------------------------------------------------
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+        labels:
+          service: urlshortener
+          component: database
+
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+        labels:
+          service: urlshortener
+          component: cache
+
+  # -------------------------------------------------------------------------
+  # Kubernetes service discovery.
+  #
+  # Uncomment when running Prometheus inside the cluster without the Operator.
+  # Pods opt in with the annotations set by the Helm chart:
+  #     prometheus.io/scrape: "true"
+  #     prometheus.io/port:   "8000"
+  #     prometheus.io/path:   "/metrics"
+  # -------------------------------------------------------------------------
+  # - job_name: kubernetes-pods
+  #   kubernetes_sd_configs:
+  #     - role: pod
+  #   relabel_configs:
+  #     - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+  #       action: keep
+  #       regex: "true"
+  #     - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+  #       action: replace
+  #       target_label: __metrics_path__
+  #       regex: (.+)
+  #     - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+  #       action: replace
+  #       regex: ([^:]+)(?::\d+)?;(\d+)
+  #       replacement: $1:$2
+  #       target_label: __address__
+  #     - source_labels: [__meta_kubernetes_namespace]
+  #       target_label: namespace
+  #     - source_labels: [__meta_kubernetes_pod_name]
+  #       target_label: pod
+  #     - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
+  #       target_label: component

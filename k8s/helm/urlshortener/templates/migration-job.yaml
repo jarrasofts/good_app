@@ -1,0 +1,87 @@
+{{- if .Values.migrations.enabled }}
+{{/*
+Database migration Job.
+
+Runs as a Helm **hook**, before the Deployments are created or updated:
+
+    pre-install, pre-upgrade   -- migrate first, then roll out the new code
+    hook-weight: "-5"          -- ahead of any other hook
+    hook-delete-policy         -- keep a failed Job's pods so the logs survive,
+                                  delete the previous successful one so the name
+                                  is free for the next release
+
+This is why the API containers run with RUN_MIGRATIONS=false: with N replicas,
+per-pod migrations race each other and, at best, one wins while the others error.
+
+Migration safety is a *code* concern, not a chart concern -- migrations must be
+backwards compatible with the currently running version, because during the
+rollout old and new pods serve traffic simultaneously. See
+backend/alembic/README for the expand/contract pattern.
+*/}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # The revision suffix gives every release its own Job name, so a failed Job
+  # from a previous release cannot block this one with an immutability error.
+  name: {{ include "urlshortener.fullname" . }}-migrate-{{ .Release.Revision }}
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migration
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  # Hard ceiling: a migration blocked on a lock must fail the release rather
+  # than hang it forever.
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+  # Clean up succeeded Jobs automatically (Kubernetes >= 1.23).
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        {{- include "urlshortener.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migration
+    spec:
+      # Never restart in place -- `backoffLimit` creates a fresh pod instead,
+      # which gives clean logs per attempt.
+      restartPolicy: Never
+      serviceAccountName: {{ include "urlshortener.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+
+      containers:
+        - name: migrate
+          image: {{ include "urlshortener.backend.image" . }}
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+
+          command: ["alembic", "upgrade", "head"]
+
+          env:
+            {{- include "urlshortener.commonEnv" . | nindent 12 }}
+            - name: WAIT_FOR_DB
+              value: "true"
+
+          envFrom:
+            - configMapRef:
+                name: {{ include "urlshortener.configMapName" . }}
+
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+
+          volumeMounts:
+            {{- include "urlshortener.tmpVolumeMounts" . | nindent 12 }}
+
+      volumes:
+        {{- include "urlshortener.tmpVolumes" . | nindent 8 }}
+{{- end }}

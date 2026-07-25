@@ -1,0 +1,54 @@
+{{- if and .Values.backend.enabled .Values.backend.aliasService.enabled }}
+{{/*
+Stable DNS alias for the backend.
+
+WHY THIS EXISTS
+---------------
+`docker/nginx.conf` is baked into the frontend image at build time and contains
+
+    upstream backend { server backend:8000; }
+
+In Docker Compose, `backend` is the service name and resolves naturally. In
+Kubernetes the real Service is `<release>-urlshortener-backend`, which would not
+resolve -- and the short-code redirect path (`/{code}` -> proxied to the API)
+would break with a 502 while the SPA kept working. That is a nasty failure mode:
+the page loads, only the links are dead.
+
+Three ways to fix it, and why this one:
+
+  1. Template the upstream and run `envsubst` at container start.
+     Rejected: the nginx entrypoint writes the rendered config into
+     /etc/nginx/conf.d, which `readOnlyRootFilesystem: true` forbids. Dropping
+     that control to save a Service is a bad trade.
+
+  2. Route `/{short_code}` at the Ingress instead.
+     Rejected: it needs `use-regex` annotations and ties the routing rules to
+     one specific ingress controller.
+
+  3. Give the backend a second, stable name (this file).
+     One extra Service object, no privilege given up, and the same config file
+     works identically in Compose and Kubernetes.
+
+The name is configurable in case `backend` is already taken in the namespace.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.backend.aliasService.name }}
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend-alias
+  annotations:
+    urlshortener.example.com/purpose: >-
+      Stable DNS name matching the `upstream backend` block compiled into the
+      frontend image's nginx configuration.
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8000
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "urlshortener.backend.selectorLabels" . | nindent 4 }}
+{{- end }}

@@ -1,0 +1,315 @@
+# =============================================================================
+# Terraform plan / apply.
+#
+# Deliberately separate from the application pipeline, because infrastructure
+# changes have a completely different risk profile: a bad application deploy
+# rolls back in 30 seconds, a bad `terraform apply` can delete a database.
+#
+# Flow:
+#   pull request  ->  fmt, validate, tfsec, plan, comment the plan on the PR
+#   merge to main ->  plan, then apply behind a required-reviewer gate
+#
+# The plan is uploaded as an artifact and the apply consumes THAT FILE, so what
+# gets applied is exactly what was reviewed -- not a fresh plan that may have
+# drifted in the meantime.
+# =============================================================================
+
+name: Terraform
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - ".github/workflows/terraform.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [development, staging, production]
+        default: staging
+      action:
+        description: Action
+        type: choice
+        options: [plan, apply]
+        default: plan
+
+# State is a global lock. Two concurrent applies against the same state file
+# will corrupt it, so never cancel a run in progress -- queue behind it.
+concurrency:
+  group: terraform-${{ github.event.inputs.environment || 'staging' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TF_VERSION: "1.9.8"
+  AWS_REGION: eu-west-1
+  # Disables the interactive prompts and colour codes that make CI logs unreadable.
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+defaults:
+  run:
+    working-directory: terraform
+
+jobs:
+  # ===========================================================================
+  validate:
+    name: Format, validate & scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: terraform fmt
+        # `-check` fails instead of rewriting; `-diff` shows what is wrong.
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform init (no backend)
+        # `-backend=false` validates syntax and provider requirements without
+        # needing credentials or touching remote state.
+        run: terraform init -backend=false
+
+      - name: terraform validate
+        run: terraform validate -no-color
+
+      - name: tfsec
+        # Static analysis for the mistakes that matter: public S3 buckets,
+        # unencrypted volumes, security groups open to 0.0.0.0/0.
+        uses: aquasecurity/tfsec-sarif-action@v0.1.4
+        with:
+          working_directory: terraform
+          sarif_file: tfsec.sarif
+        continue-on-error: true
+
+      - name: Upload the tfsec results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: terraform/tfsec.sarif
+          category: tfsec
+        continue-on-error: true
+
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: terraform
+          framework: terraform
+          quiet: true
+          soft_fail: true # report, do not block -- see the note in ci-backend.yml
+        continue-on-error: true
+
+  # ===========================================================================
+  plan:
+    name: Plan (${{ github.event.inputs.environment || 'staging' }})
+    runs-on: ubuntu-24.04
+    needs: [validate]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write # to comment the plan on the PR
+    environment:
+      # A read-only environment: gives the job the right AWS role without a
+      # reviewer gate, since planning changes nothing.
+      name: ${{ github.event.inputs.environment || 'staging' }}-plan
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # A read-only role for planning. Planning needs no write access, and
+          # giving it write access means every PR author effectively has it.
+          role-to-assume: ${{ secrets.AWS_TERRAFORM_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-tf-plan-${{ github.run_id }}
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ github.event.inputs.environment || 'staging' }}/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}"
+
+      - name: terraform plan
+        id: plan
+        run: |
+          set +e
+          terraform plan \
+            -no-color \
+            -detailed-exitcode \
+            -var-file="environments/${{ github.event.inputs.environment || 'staging' }}.tfvars" \
+            -out=tfplan
+          EXIT_CODE=$?
+          set -e
+
+          # -detailed-exitcode: 0 = no changes, 1 = error, 2 = changes present.
+          # Distinguishing "no changes" from "changes" is what lets the apply
+          # job skip cleanly instead of re-running a no-op.
+          echo "exitcode=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+
+          if [ "$EXIT_CODE" -eq 1 ]; then
+            echo "::error::terraform plan failed"
+            exit 1
+          fi
+
+          terraform show -no-color tfplan > plan.txt
+
+      - name: Summarise the plan
+        id: summary
+        run: |
+          {
+            echo "## Terraform plan — ${{ github.event.inputs.environment || 'staging' }}"
+            echo ""
+            if [ "${{ steps.plan.outputs.exitcode }}" = "0" ]; then
+              echo "No changes. Infrastructure matches the configuration."
+            else
+              echo '<details><summary>Show the plan</summary>'
+              echo ""
+              echo '```terraform'
+              # Truncated: a full plan can exceed GitHub's 65KB comment limit.
+              head -c 60000 plan.txt
+              echo ""
+              echo '```'
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment the plan on the PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('terraform/plan.txt', 'utf8');
+            const truncated = plan.length > 60000
+              ? plan.slice(0, 60000) + '\n\n... truncated, see the job summary for the full plan'
+              : plan;
+
+            const body = [
+              '### Terraform plan',
+              '',
+              '<details><summary>Show the plan</summary>',
+              '',
+              '```terraform',
+              truncated,
+              '```',
+              '',
+              '</details>',
+            ].join('\n');
+
+            // Update the existing comment rather than adding a new one on every
+            // push -- otherwise a long-lived PR accumulates a dozen stale plans.
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(
+              (c) => c.user.type === 'Bot' && c.body.startsWith('### Terraform plan'),
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Upload the plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ github.event.inputs.environment || 'staging' }}
+          path: terraform/tfplan
+          retention-days: 5
+
+  # ===========================================================================
+  apply:
+    name: Apply (${{ github.event.inputs.environment || 'staging' }})
+    runs-on: ubuntu-24.04
+    needs: [plan]
+    timeout-minutes: 60
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply'))
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      # Configure required reviewers on this Environment. Nobody should be able
+      # to change production infrastructure alone.
+      name: ${{ github.event.inputs.environment || 'staging' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_TERRAFORM_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-tf-apply-${{ github.run_id }}
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ github.event.inputs.environment || 'staging' }}/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}"
+
+      - name: Download the reviewed plan
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ github.event.inputs.environment || 'staging' }}
+          path: terraform
+
+      - name: terraform apply
+        # Applies the SAVED plan file, not a fresh plan. This is the whole point
+        # of the artifact: what is applied is byte-for-byte what was reviewed,
+        # even if someone changed the infrastructure in between.
+        run: terraform apply -no-color -auto-approve tfplan
+
+      - name: Publish the outputs
+        run: |
+          {
+            echo "## Terraform outputs"
+            echo ""
+            echo '```'
+            # `-raw` on a specific output would print secrets; the summary output
+            # is deliberately free of sensitive values.
+            terraform output -raw deployment_summary
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

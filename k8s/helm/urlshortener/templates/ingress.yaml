@@ -1,0 +1,57 @@
+{{- if .Values.ingress.enabled }}
+{{/*
+Ingress.
+
+Path ordering is load-bearing, exactly as it is in docker/nginx.conf:
+`/api` and `/health` must be matched before the frontend's `/` catch-all.
+The nginx ingress controller sorts by path length descending, so the longer
+prefixes win -- but the order here is kept explicit so the intent survives a
+change of controller.
+
+Everything not under `/api` goes to the frontend, whose own nginx then decides
+whether a given path is an SPA route or a short code to proxy back to the API.
+Keeping that decision in one place (the config file that is tested in Compose)
+means there is only one set of rules to get right.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "urlshortener.fullname" . }}
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+
+  rules:
+    {{- range .Values.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                {{- if eq .service "backend" }}
+                name: {{ include "urlshortener.fullname" $ }}-backend
+                port:
+                  number: {{ $.Values.backend.service.port }}
+                {{- else }}
+                name: {{ include "urlshortener.fullname" $ }}-frontend
+                port:
+                  number: {{ $.Values.frontend.service.port }}
+                {{- end }}
+          {{- end }}
+    {{- end }}
+{{- end }}

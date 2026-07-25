@@ -1,0 +1,137 @@
+# =============================================================================
+# The single most important lines in this file are the secret patterns at the
+# top. A credential committed to Git is compromised permanently -- rewriting
+# history does not remove it from forks, clones, or anyone's reflog.
+# =============================================================================
+
+# --- Secrets -----------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials.json
+service-account*.json
+kubeconfig
+*.kubeconfig
+
+# --- Terraform ---------------------------------------------------------------
+# State contains every value the configuration touched, in plaintext -- including
+# generated database passwords.
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+crash.log
+crash.*.log
+*.tfvars
+!*.tfvars.example
+!terraform/environments/*.tfvars
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+tfplan
+*.tfplan
+.terraformrc
+terraform.rc
+
+# --- Python ------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib60/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+.python-version
+
+# Test and type-checker caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+junit.xml
+.hypothesis/
+
+# --- Node --------------------------------------------------------------------
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+.npm
+.eslintcache
+*.tsbuildinfo
+
+# Build output
+frontend/dist/
+frontend/dist-ssr/
+frontend/coverage/
+.vite/
+
+# --- Docker ------------------------------------------------------------------
+docker-compose.override.yml
+.docker/
+
+# --- Kubernetes / Helm -------------------------------------------------------
+k8s/helm/**/charts/
+k8s/helm/**/Chart.lock
+*.tgz
+rendered/
+values-local.yaml
+*.local.yaml
+
+# --- Load testing ------------------------------------------------------------
+load-test-summary.json
+k6-results/
+*.k6.json
+
+# --- Editors and OS ----------------------------------------------------------
+.idea/
+.vscode/
+!.vscode/extensions.json
+!.vscode/settings.shared.json
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Logs and temporary files ------------------------------------------------
+*.log
+logs/
+tmp/
+temp/
+.cache/

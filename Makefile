@@ -1,0 +1,165 @@
+# =============================================================================
+# Developer entry points.
+#
+# The rule this Makefile follows: every target here runs the SAME command CI
+# runs. If `make lint` passes locally and CI fails on linting, this file is
+# wrong, not CI.
+#
+#   make help     list every target
+#   make up       start the whole stack
+#   make check    everything CI will run
+# =============================================================================
+
+.DEFAULT_GOAL := help
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+
+COMPOSE := docker compose -f docker/docker-compose.yml
+BACKEND := cd backend &&
+FRONTEND := cd frontend &&
+
+# `.PHONY` on everything: none of these targets produce a file with their own
+# name, and without it a directory called `test` would silently break `make test`.
+.PHONY: help up down restart logs ps clean \
+        backend-install backend-lint backend-format backend-typecheck backend-test backend-test-unit backend-audit \
+        frontend-install frontend-lint frontend-format frontend-typecheck frontend-test frontend-build \
+        migrate migration shell-backend shell-db shell-redis \
+        smoke load-test check ci helm-lint helm-template tf-fmt tf-validate
+
+# -----------------------------------------------------------------------------
+help: ## Show this help
+	@echo "URL Shortener — available targets"
+	@echo ""
+	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
+		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-22s\033[0m %s\n", $$1, $$2}'
+	@echo ""
+
+# =============================================================================
+# Stack
+# =============================================================================
+up: ## Start the full stack (http://localhost:8080)
+	@test -f .env || (echo "Creating .env from .env.example"; cp .env.example .env)
+	$(COMPOSE) up --build -d
+	@echo ""
+	@echo "  App ........ http://localhost:8080"
+	@echo "  API docs ... http://localhost:8000/docs"
+	@echo ""
+	@echo "  Follow the logs with: make logs"
+
+up-obs: ## Start the stack plus Jaeger, Prometheus and Grafana
+	$(COMPOSE) --profile observability up --build -d
+	@echo "  Jaeger ....... http://localhost:16686"
+	@echo "  Prometheus ... http://localhost:9090"
+	@echo "  Grafana ...... http://localhost:3000 (admin/admin)"
+
+down: ## Stop the stack (volumes are preserved)
+	$(COMPOSE) down
+
+clean: ## Stop the stack AND delete the data volumes
+	$(COMPOSE) down --volumes --remove-orphans
+
+restart: ## Restart the API and the worker
+	$(COMPOSE) restart backend celery_worker
+
+logs: ## Follow the application logs
+	$(COMPOSE) logs -f backend celery_worker
+
+ps: ## Show container status
+	$(COMPOSE) ps
+
+# =============================================================================
+# Backend
+# =============================================================================
+backend-install: ## Install the backend dependencies
+	$(BACKEND) poetry install
+
+backend-lint: ## ruff check + format --check (exactly what CI runs)
+	$(BACKEND) poetry run ruff check .
+	$(BACKEND) poetry run ruff format --check .
+
+backend-format: ## Fix formatting and auto-fixable lint errors
+	$(BACKEND) poetry run ruff check --fix .
+	$(BACKEND) poetry run ruff format .
+
+backend-typecheck: ## mypy --strict
+	$(BACKEND) poetry run mypy app
+
+backend-test: ## Full test suite (needs Docker for testcontainers)
+	$(BACKEND) poetry run pytest -v
+
+backend-test-unit: ## Unit tests only — no Docker required
+	$(BACKEND) poetry run pytest -v -m "not integration"
+
+backend-audit: ## Scan dependencies for known CVEs
+	$(BACKEND) poetry run pip-audit --strict --desc
+
+# =============================================================================
+# Frontend
+# =============================================================================
+frontend-install: ## Install the frontend dependencies
+	$(FRONTEND) npm install
+
+frontend-lint: ## ESLint
+	$(FRONTEND) npm run lint
+
+frontend-format: ## Prettier (writes)
+	$(FRONTEND) npm run format
+
+frontend-typecheck: ## tsc --noEmit
+	$(FRONTEND) npm run typecheck
+
+frontend-test: ## Vitest
+	$(FRONTEND) npm test
+
+frontend-build: ## Production build
+	$(FRONTEND) npm run build
+
+# =============================================================================
+# Database
+# =============================================================================
+migrate: ## Apply all migrations
+	$(COMPOSE) run --rm migrate
+
+migration: ## Create a migration: make migration m="add expires_at index"
+	@test -n "$(m)" || (echo "Usage: make migration m=\"description\""; exit 1)
+	$(BACKEND) poetry run alembic revision --autogenerate -m "$(m)"
+
+shell-db: ## psql into the local database
+	$(COMPOSE) exec postgres psql -U urlshortener -d urlshortener
+
+shell-redis: ## redis-cli into the local cache (db 0)
+	$(COMPOSE) exec redis redis-cli -n 0
+
+shell-backend: ## Shell inside the API container
+	$(COMPOSE) exec backend /bin/bash
+
+# =============================================================================
+# Verification
+# =============================================================================
+smoke: ## Smoke test the local stack
+	./scripts/smoke-test.sh http://localhost:8080
+
+load-test: ## k6 load test against the local stack
+	k6 run scripts/load-test.js
+
+helm-lint: ## Lint the Helm chart against every values file
+	helm lint k8s/helm/urlshortener --strict
+	helm lint k8s/helm/urlshortener --strict --values k8s/helm/urlshortener/values-staging.yaml
+	helm lint k8s/helm/urlshortener --strict --values k8s/helm/urlshortener/values-production.yaml
+
+helm-template: ## Render the chart to stdout (for reviewing a change)
+	helm template urlshortener k8s/helm/urlshortener \
+		--values k8s/helm/urlshortener/values-staging.yaml
+
+tf-fmt: ## Format the Terraform
+	terraform -chdir=terraform fmt -recursive
+
+tf-validate: ## Validate the Terraform (no credentials required)
+	terraform -chdir=terraform init -backend=false
+	terraform -chdir=terraform validate
+
+check: backend-lint backend-typecheck backend-test frontend-lint frontend-typecheck frontend-test ## Everything CI runs
+	@echo ""
+	@echo "  All checks passed."
+
+ci: check helm-lint ## check + Helm lint

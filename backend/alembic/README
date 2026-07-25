@@ -1,0 +1,60 @@
+Alembic migrations
+==================
+
+Async-enabled environment (see `env.py`). The database URL is read from the
+application's `Settings` object, never from `alembic.ini`, so migrations can
+never target a different database than the running application.
+
+Common commands (run from `backend/`)
+-------------------------------------
+
+    # Apply everything
+    alembic upgrade head
+
+    # Autogenerate a new revision after editing app/db/models.py
+    alembic revision --autogenerate -m "add expires_at index"
+
+    # Inspect what would run, without touching the database
+    alembic upgrade head --sql
+
+    # Roll back one revision
+    alembic downgrade -1
+
+    # Where are we?
+    alembic current
+    alembic history --verbose
+
+Review checklist for every migration
+------------------------------------
+
+1. **Is it reversible?** `downgrade()` must be a real implementation. A
+   migration you cannot roll back is a migration you cannot deploy on a Friday.
+
+2. **Does it lock a hot table?** `ALTER TABLE ... ADD COLUMN` with a non-null
+   default rewrites the whole table on PostgreSQL < 11 and takes an ACCESS
+   EXCLUSIVE lock. For large tables use:
+
+       op.execute("CREATE INDEX CONCURRENTLY ...")
+
+   with `transaction_per_migration=False` for that revision, since CONCURRENTLY
+   cannot run inside a transaction.
+
+3. **Is it backwards compatible?** During a rolling deploy the old and new
+   application versions run simultaneously. The safe sequence is always:
+
+       add nullable column  ->  deploy code that writes it  ->  backfill
+       ->  deploy code that reads it  ->  add NOT NULL
+
+   Never combine those steps into one migration.
+
+4. **`lock_timeout`** is set to 10s in `env.py`. A migration that cannot get its
+   lock fails fast instead of queueing behind a long query and blocking every
+   subsequent statement on the table.
+
+Autogenerate caveats
+--------------------
+
+`compare_type=True` and `compare_server_default=True` are enabled, which catches
+more drift than the defaults but occasionally produces spurious diffs for
+server defaults that PostgreSQL normalises (`now()` vs `CURRENT_TIMESTAMP`).
+Always read the generated file before committing it.

@@ -1,0 +1,59 @@
+{
+  "$comment": "Consumer-driven contract for GET /api/analytics. Stands in for a Pact broker document: the frontend declares what it reads, the backend test-suite verifies a real response satisfies it. Removing a field or changing its type here is a breaking change and must be a new version (analytics-v2.json) with both versions served during the migration.",
+  "consumer": "urlshortener-frontend",
+  "provider": "urlshortener-api",
+  "version": "1.0.0",
+  "interaction": {
+    "description": "top links for the last 24 hours",
+    "request": {
+      "method": "GET",
+      "path": "/api/analytics",
+      "headers": {
+        "X-API-Key": "<admin key>"
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json"
+      }
+    }
+  },
+  "consumedFields": {
+    "response": ["window_hours", "generated_at", "total_clicks", "items"],
+    "item": ["short_code", "short_url", "long_url", "clicks", "last_click_at"]
+  },
+  "errorContract": {
+    "unauthorizedStatus": 401,
+    "unauthorizedCode": "unauthorized",
+    "$comment": "The dashboard clears the stored key and re-prompts on 401. A 403 would leave it in a retry loop."
+  },
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "AnalyticsResponse",
+    "type": "object",
+    "required": ["window_hours", "generated_at", "total_clicks", "items"],
+    "properties": {
+      "window_hours": { "type": "integer", "minimum": 1 },
+      "generated_at": { "type": "string" },
+      "total_clicks": { "type": "integer", "minimum": 0 },
+      "items": {
+        "type": "array",
+        "maxItems": 100,
+        "items": {
+          "type": "object",
+          "required": ["short_code", "short_url", "long_url", "clicks", "created_at"],
+          "properties": {
+            "short_code": { "type": "string", "minLength": 3, "maxLength": 32 },
+            "short_url": { "type": "string", "format": "uri" },
+            "long_url": { "type": "string", "format": "uri" },
+            "clicks": { "type": "integer", "minimum": 0 },
+            "last_click_at": { "type": ["string", "null"] },
+            "created_at": { "type": "string" }
+          },
+          "$comment": "additionalProperties is intentionally permitted: the provider may add fields without breaking this consumer (Postel's law, applied to contracts)."
+        }
+      }
+    }
+  }
+}

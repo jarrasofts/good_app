@@ -1,0 +1,125 @@
+# =============================================================================
+# Staging overrides.
+#
+#   helm upgrade --install urlshortener k8s/helm/urlshortener \
+#     --namespace urlshortener-staging --create-namespace \
+#     --values k8s/helm/urlshortener/values-staging.yaml \
+#     --set global.imageTag=$GITHUB_SHA
+#
+# Staging is a *production rehearsal*: same managed dependencies, same security
+# posture, same probes. Only the scale and the sampling rate differ. A staging
+# environment that differs structurally from production tests nothing.
+# =============================================================================
+
+environment: staging
+
+global:
+  imagePullPolicy: Always # tags move in staging; always re-pull
+
+config:
+  baseUrl: "https://staging.sho.rt"
+  corsOrigins: "https://staging.sho.rt"
+  logLevel: INFO
+  debug: false
+
+  hstsEnabled: true
+  blockPrivateUrlTargets: true
+
+  rateLimitRequests: 300
+  rateLimitWriteRequests: 30
+
+  otelEnabled: true
+  otelEndpoint: "http://opentelemetry-collector.observability:4318"
+  # Sample everything in staging: the traffic is low and complete traces are
+  # worth far more than the storage they cost.
+  otelSamplerRatio: 1.0
+
+# Secrets come from External Secrets Operator, which syncs them from AWS
+# Secrets Manager into a Kubernetes Secret named below.
+secrets:
+  create: false
+  existingSecret: urlshortener-staging-secrets
+
+backend:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 200m
+      memory: 384Mi
+    limits:
+      memory: 768Mi
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 8
+
+worker:
+  concurrency: 4
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 5
+
+frontend:
+  replicaCount: 2
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-staging
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "64k"
+    nginx.ingress.kubernetes.io/limit-rps: "100"
+  hosts:
+    - host: staging.sho.rt
+      paths:
+        - path: /api
+          pathType: Prefix
+          service: backend
+        - path: /health
+          pathType: Prefix
+          service: backend
+        - path: /
+          pathType: Prefix
+          service: frontend
+  tls:
+    - secretName: urlshortener-staging-tls
+      hosts:
+        - staging.sho.rt
+
+# Managed services, exactly as in production.
+postgresql:
+  enabled: false
+  external:
+    host: urlshortener-staging.abcdefghijkl.eu-west-1.rds.amazonaws.com
+    port: 5432
+    database: urlshortener
+    username: urlshortener
+
+redis:
+  enabled: false
+  external:
+    host: urlshortener-staging.abcdef.ng.0001.euw1.cache.amazonaws.com
+    port: 6379
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+  prometheusRule:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+
+networkPolicy:
+  enabled: true
+  allowedEgressCIDRs:
+    # The VPC CIDR only: RDS and ElastiCache live inside it, and nothing in this
+    # application needs to reach the public internet.
+    - 10.0.0.0/16
+
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/urlshortener-staging

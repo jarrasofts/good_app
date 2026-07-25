@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en" class="h-full">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+    <!--
+      Security headers are set by nginx (docker/nginx.conf) because a <meta>
+      CSP cannot express frame-ancestors and is trivially stripped. The meta tag
+      below is only the referrer policy, which is honoured from markup and is
+      useful even when the app is opened from a file:// URL during debugging.
+    -->
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+
+    <meta name="description" content="Shorten links and track their clicks." />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#4f46e5" />
+
+    <!-- Inline SVG favicon: one fewer request, and no 404 in the console. -->
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%F0%9F%94%97%3C/text%3E%3C/svg%3E"
+    />
+
+    <title>Shortlink · URL shortener</title>
+  </head>
+  <body class="h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100">
+    <!--
+      A visible fallback for the (rare, but real) case where JavaScript fails
+      to load. Better than a blank white page with no explanation.
+    -->
+    <noscript>
+      <div style="padding: 2rem; font-family: system-ui, sans-serif">
+        <h1>JavaScript is required</h1>
+        <p>This dashboard needs JavaScript. Short links themselves work without it.</p>
+      </div>
+    </noscript>
+
+    <div id="root" class="h-full"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

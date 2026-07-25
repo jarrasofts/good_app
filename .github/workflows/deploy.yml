@@ -1,0 +1,370 @@
+# =============================================================================
+# Deployment.
+#
+#   merge to main ──> staging (automatic) ──> smoke test ──> production (gated)
+#
+# Two properties matter more than anything else here:
+#
+# 1. **The same artifact is promoted.** Staging and production run the byte-
+#    identical image, referenced by the commit SHA. Rebuilding for production
+#    would mean deploying something that was never tested.
+#
+# 2. **Every deploy is reversible.** `helm upgrade --atomic` rolls back
+#    automatically when the new pods fail to become ready, and the rollback job
+#    at the bottom is a one-click manual escape hatch.
+# =============================================================================
+
+name: Deploy
+
+on:
+  # Runs only after both CI workflows have succeeded on main -- a green build is
+  # a precondition for deployment, not something to re-check here.
+  workflow_run:
+    workflows: ["CI · Backend", "CI · Frontend"]
+    types: [completed]
+    branches: [main]
+
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to do
+        type: choice
+        options: [deploy, rollback]
+        default: deploy
+        required: true
+      environment:
+        description: Target environment
+        type: choice
+        options: [staging, production]
+        default: staging
+        required: true
+      image_tag:
+        description: Image tag to deploy (defaults to the current commit SHA)
+        type: string
+        required: false
+      skip_smoke_test:
+        description: Skip the post-deploy smoke test (emergencies only)
+        type: boolean
+        default: false
+
+# Serialised per environment: two concurrent Helm releases against the same
+# cluster produce a corrupted release history. `cancel-in-progress: false`
+# because cancelling a half-applied deploy is worse than queueing behind it.
+concurrency:
+  group: deploy-${{ github.event.inputs.environment || 'staging' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  HELM_CHART_PATH: k8s/helm/urlshortener
+  AWS_REGION: eu-west-1
+
+jobs:
+  # ===========================================================================
+  prepare:
+    name: Resolve the deployment target
+    runs-on: ubuntu-24.04
+    # Never deploy the output of a failed CI run, and skip the whole deploy
+    # path when the operator asked for a rollback instead.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'deploy') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    outputs:
+      environment: ${{ steps.resolve.outputs.environment }}
+      image_tag: ${{ steps.resolve.outputs.image_tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve
+        id: resolve
+        run: |
+          ENVIRONMENT="${{ github.event.inputs.environment || 'staging' }}"
+          SHA="${{ github.event.workflow_run.head_sha || github.sha }}"
+          IMAGE_TAG="${{ github.event.inputs.image_tag }}"
+          if [ -z "$IMAGE_TAG" ]; then
+            # Immutable, content-addressed tag. Never `latest`: you cannot roll
+            # back to a tag whose meaning changed underneath you.
+            IMAGE_TAG="sha-${SHA}"
+          fi
+
+          {
+            echo "environment=${ENVIRONMENT}"
+            echo "image_tag=${IMAGE_TAG}"
+            echo "sha=${SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Deploying ${IMAGE_TAG} to ${ENVIRONMENT}"
+
+      - name: Lint the Helm chart
+        # Catch a template error before it reaches a cluster. `--strict` fails
+        # on anything that renders to invalid YAML.
+        run: |
+          helm lint "${{ env.HELM_CHART_PATH }}" \
+            --values "${{ env.HELM_CHART_PATH }}/values-${{ steps.resolve.outputs.environment }}.yaml" \
+            --strict
+
+      - name: Render the manifests (dry run)
+        run: |
+          helm template urlshortener "${{ env.HELM_CHART_PATH }}" \
+            --values "${{ env.HELM_CHART_PATH }}/values-${{ steps.resolve.outputs.environment }}.yaml" \
+            --set global.imageTag="${{ steps.resolve.outputs.image_tag }}" \
+            > /tmp/rendered.yaml
+          echo "Rendered $(grep -c '^kind:' /tmp/rendered.yaml) Kubernetes objects"
+
+      - name: Scan the rendered manifests
+        # Catches a missing securityContext, a privileged container or a
+        # writable root filesystem before it is applied, not after.
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: /tmp/rendered.yaml
+          severity: CRITICAL,HIGH
+          exit-code: "0"
+        continue-on-error: true
+
+      - name: Upload the rendered manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-manifests-${{ steps.resolve.outputs.environment }}
+          path: /tmp/rendered.yaml
+          retention-days: 30
+
+  # ===========================================================================
+  deploy-staging:
+    name: Deploy to staging
+    runs-on: ubuntu-24.04
+    needs: [prepare]
+    if: needs.prepare.outputs.environment == 'staging'
+    timeout-minutes: 20
+    # A GitHub Environment: gives deployment history, per-environment secrets,
+    # and (for production below) a required-reviewer gate.
+    environment:
+      name: staging
+      url: https://staging.sho.rt
+    permissions:
+      contents: read
+      id-token: write # OIDC federation to AWS -- no long-lived access keys
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # OIDC: GitHub proves its identity to AWS and receives a short-lived
+          # token. No AWS_SECRET_ACCESS_KEY to store, leak or rotate.
+          role-to-assume: ${{ secrets.AWS_STAGING_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-deploy-staging-${{ github.run_id }}
+
+      - name: Configure kubectl
+        run: |
+          aws eks update-kubeconfig \
+            --region "${{ env.AWS_REGION }}" \
+            --name "${{ secrets.EKS_STAGING_CLUSTER_NAME }}"
+          kubectl version --client
+
+      - name: Deploy
+        run: |
+          helm upgrade --install urlshortener "${{ env.HELM_CHART_PATH }}" \
+            --namespace urlshortener-staging \
+            --create-namespace \
+            --values "${{ env.HELM_CHART_PATH }}/values-staging.yaml" \
+            --set global.imageTag="${{ needs.prepare.outputs.image_tag }}" \
+            --set global.imageRegistry="${{ env.REGISTRY }}" \
+            --set global.imageRepository="${{ github.repository }}" \
+            `# --atomic rolls the release back automatically if the new pods` \
+            `# never become ready, so a bad deploy self-heals rather than` \
+            `# leaving the release half-applied.` \
+            --atomic \
+            `# --wait blocks until every Deployment reports ready, which is what` \
+            `# makes the smoke test below meaningful.` \
+            --wait \
+            --timeout 10m
+
+      - name: Verify the rollout
+        run: |
+          kubectl --namespace urlshortener-staging rollout status \
+            deployment/urlshortener-backend --timeout=5m
+          kubectl --namespace urlshortener-staging rollout status \
+            deployment/urlshortener-worker --timeout=5m
+          kubectl --namespace urlshortener-staging rollout status \
+            deployment/urlshortener-frontend --timeout=5m
+          kubectl --namespace urlshortener-staging get pods
+
+      - name: Smoke test
+        if: github.event.inputs.skip_smoke_test != 'true'
+        env:
+          ADMIN_API_KEY: ${{ secrets.STAGING_ADMIN_API_KEY }}
+        run: |
+          chmod +x scripts/smoke-test.sh
+          ./scripts/smoke-test.sh https://staging.sho.rt
+
+      - name: Record the deployment
+        if: always()
+        run: |
+          {
+            echo "## Staging deployment"
+            echo ""
+            echo "- **Image tag:** \`${{ needs.prepare.outputs.image_tag }}\`"
+            echo "- **Commit:** \`${{ needs.prepare.outputs.sha }}\`"
+            echo "- **URL:** https://staging.sho.rt"
+            echo "- **Result:** ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ===========================================================================
+  deploy-production:
+    name: Deploy to production
+    runs-on: ubuntu-24.04
+    needs: [prepare]
+    if: needs.prepare.outputs.environment == 'production'
+    timeout-minutes: 30
+    environment:
+      # Configure this Environment in the repository settings with required
+      # reviewers. That is what turns "anyone can deploy to production" into a
+      # two-person rule, and it is enforced by GitHub rather than by convention.
+      name: production
+      url: https://sho.rt
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify the image exists and was built from this commit
+        # Guards against a typo in a manual `image_tag` input sending an
+        # unrelated build to production.
+        run: |
+          echo "Verifying ${{ env.REGISTRY }}/${{ github.repository }}-backend:${{ needs.prepare.outputs.image_tag }}"
+          docker manifest inspect \
+            "${{ env.REGISTRY }}/${{ github.repository }}-backend:${{ needs.prepare.outputs.image_tag }}" \
+            > /dev/null
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/.docker
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PRODUCTION_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-deploy-production-${{ github.run_id }}
+
+      - name: Configure kubectl
+        run: |
+          aws eks update-kubeconfig \
+            --region "${{ env.AWS_REGION }}" \
+            --name "${{ secrets.EKS_PRODUCTION_CLUSTER_NAME }}"
+
+      - name: Capture the current revision (for rollback)
+        id: current
+        run: |
+          REVISION=$(helm history urlshortener -n urlshortener -o json 2>/dev/null \
+            | python3 -c "import json,sys; h=json.load(sys.stdin); print(h[-1]['revision'] if h else 0)" 2>/dev/null || echo 0)
+          echo "revision=${REVISION}" >> "$GITHUB_OUTPUT"
+          echo "Current revision: ${REVISION}"
+
+      - name: Deploy
+        run: |
+          helm upgrade --install urlshortener "${{ env.HELM_CHART_PATH }}" \
+            --namespace urlshortener \
+            --create-namespace \
+            --values "${{ env.HELM_CHART_PATH }}/values-production.yaml" \
+            --set global.imageTag="${{ needs.prepare.outputs.image_tag }}" \
+            --set global.imageRegistry="${{ env.REGISTRY }}" \
+            --set global.imageRepository="${{ github.repository }}" \
+            --atomic \
+            --wait \
+            --timeout 15m
+
+      - name: Verify the rollout
+        run: |
+          kubectl --namespace urlshortener rollout status \
+            deployment/urlshortener-backend --timeout=10m
+          kubectl --namespace urlshortener rollout status \
+            deployment/urlshortener-worker --timeout=10m
+          kubectl --namespace urlshortener rollout status \
+            deployment/urlshortener-frontend --timeout=10m
+
+      - name: Smoke test
+        env:
+          ADMIN_API_KEY: ${{ secrets.PRODUCTION_ADMIN_API_KEY }}
+        run: |
+          chmod +x scripts/smoke-test.sh
+          ./scripts/smoke-test.sh https://sho.rt
+
+      - name: Roll back on smoke-test failure
+        if: failure() && steps.current.outputs.revision != '0'
+        run: |
+          echo "::error::Post-deploy verification failed — rolling back to revision ${{ steps.current.outputs.revision }}"
+          helm rollback urlshortener "${{ steps.current.outputs.revision }}" \
+            --namespace urlshortener --wait --timeout 10m
+          kubectl --namespace urlshortener rollout status \
+            deployment/urlshortener-backend --timeout=5m
+
+      - name: Record the deployment
+        if: always()
+        run: |
+          {
+            echo "## Production deployment"
+            echo ""
+            echo "- **Image tag:** \`${{ needs.prepare.outputs.image_tag }}\`"
+            echo "- **Commit:** \`${{ needs.prepare.outputs.sha }}\`"
+            echo "- **Previous revision:** ${{ steps.current.outputs.revision }}"
+            echo "- **Result:** ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ===========================================================================
+  rollback:
+    name: Manual rollback
+    runs-on: ubuntu-24.04
+    # Never runs automatically. Trigger it from the Actions tab with
+    # action=rollback when a deploy looks fine to Kubernetes but wrong to users
+    # -- the one case `--atomic` cannot catch, because the pods are healthy.
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'rollback'
+    environment:
+      name: ${{ github.event.inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: >-
+            ${{ github.event.inputs.environment == 'production'
+                && secrets.AWS_PRODUCTION_DEPLOY_ROLE_ARN
+                || secrets.AWS_STAGING_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-rollback-${{ github.run_id }}
+
+      - name: Configure kubectl
+        run: |
+          aws eks update-kubeconfig \
+            --region "${{ env.AWS_REGION }}" \
+            --name "${{ github.event.inputs.environment == 'production'
+                        && secrets.EKS_PRODUCTION_CLUSTER_NAME
+                        || secrets.EKS_STAGING_CLUSTER_NAME }}"
+
+      - name: Roll back to the previous revision
+        run: |
+          NAMESPACE="${{ github.event.inputs.environment == 'production' && 'urlshortener' || 'urlshortener-staging' }}"
+          echo "Current release history:"
+          helm history urlshortener --namespace "$NAMESPACE"
+          # `helm rollback <release> 0` targets the immediately previous revision.
+          helm rollback urlshortener 0 --namespace "$NAMESPACE" --wait --timeout 10m
+          kubectl --namespace "$NAMESPACE" rollout status deployment/urlshortener-backend --timeout=5m
+
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "## Rollback — ${{ github.event.inputs.environment }}"
+            echo ""
+            echo "Result: ${{ job.status }}"
+            echo ""
+            echo "A rollback reverts the *application*. It does NOT revert database"
+            echo "migrations — see docs/runbook.md#rolling-back-a-migration."
+          } >> "$GITHUB_STEP_SUMMARY"

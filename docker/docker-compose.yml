@@ -1,0 +1,394 @@
+# =============================================================================
+# Local development stack.
+#
+#   cp .env.example .env      # once
+#   docker compose up --build # from the repository root
+#
+# The root `.env` sets COMPOSE_FILE=docker/docker-compose.yml, which is why a
+# bare `docker compose up` from the repo root finds this file. Every variable
+# below has a working default, so the stack also comes up with no `.env` at all
+# using `docker compose -f docker/docker-compose.yml up`.
+#
+# Entry point once running:  http://localhost:8080
+#   /            React app (create a link)
+#   /analytics   dashboard (admin key: see ADMIN_API_KEY below)
+#   /{code}      301 redirect, served by the API
+#
+# Optional profiles:
+#   docker compose --profile observability up   # + Jaeger, Prometheus, Grafana
+#   docker compose --profile tools up           # + Flower (Celery UI)
+# =============================================================================
+
+name: urlshortener
+
+# ---------------------------------------------------------------------------
+# YAML anchors: shared configuration blocks. Defined once, referenced with `<<`.
+# Without these, the backend and worker services drift apart the first time
+# someone adds an environment variable to one and forgets the other.
+# ---------------------------------------------------------------------------
+x-app-environment: &app-environment
+  ENVIRONMENT: ${ENVIRONMENT:-local}
+  DEBUG: ${DEBUG:-true}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  # Console renderer locally: JSON logs are unreadable in a terminal.
+  LOG_JSON: ${LOG_JSON:-false}
+  BASE_URL: ${BASE_URL:-http://localhost:8080}
+
+  # `postgres` / `redis` are Compose service names, resolved by the embedded DNS.
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-urlshortener}:${POSTGRES_PASSWORD:-urlshortener}@postgres:5432/${POSTGRES_DB:-urlshortener}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/1
+  CELERY_RESULT_BACKEND: redis://redis:6379/2
+
+  ADMIN_API_KEY: ${ADMIN_API_KEY:-local-dev-admin-key-change-me}
+  IP_HASH_SALT: ${IP_HASH_SALT:-local-dev-salt-change-me}
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost:5173}
+
+  # Compose has exactly one proxy in front of the API (the nginx frontend), so
+  # exactly one X-Forwarded-For hop is trustworthy.
+  TRUSTED_PROXY_HOPS: "1"
+
+  RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+  RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-200}
+  RATE_LIMIT_WRITE_REQUESTS: ${RATE_LIMIT_WRITE_REQUESTS:-20}
+
+  CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-3600}
+  NEGATIVE_CACHE_TTL_SECONDS: ${NEGATIVE_CACHE_TTL_SECONDS:-30}
+
+  METRICS_ENABLED: "true"
+  OTEL_ENABLED: ${OTEL_ENABLED:-false}
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+  OTEL_SERVICE_NAME: urlshortener-api
+  OTEL_TRACES_SAMPLER_RATIO: "1.0"
+
+x-healthcheck-defaults: &healthcheck-defaults
+  interval: 10s
+  timeout: 5s
+  retries: 5
+  # `start_period` failures do not count towards `retries`, which is what stops
+  # a slow first boot from being reported as unhealthy.
+  start_period: 30s
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    # Unbounded container logs are a classic way to fill a developer's disk.
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # =========================================================================
+  # PostgreSQL
+  # =========================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: urlshortener-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-urlshortener}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-urlshortener}
+      POSTGRES_DB: ${POSTGRES_DB:-urlshortener}
+      # Faster initdb locally; irrelevant to correctness.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    ports:
+      # Exposed so you can attach psql/DataGrip from the host. Bound to
+      # 127.0.0.1 only -- never 0.0.0.0, which would put a database with a
+      # guessable password on your LAN.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # `-U` matters: without it pg_isready checks the wrong role and reports
+      # ready before the application database exists.
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-urlshortener} -d ${POSTGRES_DB:-urlshortener}"]
+      <<: *healthcheck-defaults
+    command:
+      # Dev-friendly tuning. `max_connections` is generous because the API,
+      # the worker and your local psql all hold pools.
+      - postgres
+      - -c
+      - max_connections=100
+      - -c
+      - shared_buffers=256MB
+      # Log anything slower than 200ms so an N+1 shows up while developing.
+      - -c
+      - log_min_duration_statement=200
+    logging: *default-logging
+    networks: [urlshortener]
+
+  # =========================================================================
+  # Redis -- cache (db 0), broker (db 1), results (db 2)
+  # =========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: urlshortener-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    command:
+      - redis-server
+      # AOF persistence: the *cache* is disposable, but the Celery broker lives
+      # in the same instance and losing its queue means losing click events.
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-256mb}
+      # `allkeys-lru` would evict queued Celery messages under pressure.
+      # `volatile-lru` only evicts keys that have a TTL -- i.e. cache entries
+      # and rate-limit windows, never the broker's lists.
+      - --maxmemory-policy
+      - volatile-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      <<: *healthcheck-defaults
+    logging: *default-logging
+    networks: [urlshortener]
+
+  # =========================================================================
+  # Database migrations -- runs once, then exits
+  # =========================================================================
+  migrate:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      target: runtime
+    image: urlshortener-backend:local
+    container_name: urlshortener-migrate
+    environment: *app-environment
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # `restart: "no"` plus `service_completed_successfully` below is what makes
+    # this a proper one-shot job: the API waits for migrations to finish rather
+    # than racing them.
+    restart: "no"
+    logging: *default-logging
+    networks: [urlshortener]
+
+  # =========================================================================
+  # API
+  # =========================================================================
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        VERSION: ${VERSION:-1.0.0-local}
+    image: urlshortener-backend:local
+    container_name: urlshortener-backend
+    restart: unless-stopped
+    environment:
+      <<: *app-environment
+      RUN_MIGRATIONS: "false" # the `migrate` service owns this
+    volumes:
+      # Bind-mount the source for hot reload. The virtualenv lives at /opt/venv
+      # (not inside /app) precisely so this mount cannot shadow it.
+      - ../backend/app:/app/app:ro
+      - ../backend/alembic:/app/alembic:ro
+    ports:
+      # Direct access for `curl localhost:8000/docs`; normal traffic goes
+      # through nginx on :8080.
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      # `--reload` for development only. It runs a file-watcher process and is
+      # explicitly unsupported in production.
+      - --reload
+      - --reload-dir
+      - /app/app
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - "*"
+      - --no-access-log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2).status==200 else 1)"]
+      <<: *healthcheck-defaults
+    logging: *default-logging
+    networks: [urlshortener]
+
+  # =========================================================================
+  # Celery worker -- scaled independently of the API
+  # =========================================================================
+  celery_worker:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      target: runtime
+    image: urlshortener-backend:local
+    container_name: urlshortener-worker
+    restart: unless-stopped
+    environment:
+      <<: *app-environment
+      CELERY_CONCURRENCY: ${CELERY_CONCURRENCY:-4}
+      OTEL_SERVICE_NAME: urlshortener-worker
+    volumes:
+      - ../backend/app:/app/app:ro
+    command: ["./scripts/run_celery_worker.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # `celery inspect ping` asks the worker itself, not just the process
+      # table -- a wedged worker with a live PID still fails this.
+      # The destination must match the --hostname the entrypoint sets
+      # (`worker@$HOSTNAME`); `$$` escapes the `$` so Compose passes it through
+      # to the shell inside the container rather than interpolating it here.
+      test: ["CMD-SHELL", "celery --app app.core.celery_app.celery_app inspect ping -d worker@$$HOSTNAME --timeout 5"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    logging: *default-logging
+    networks: [urlshortener]
+
+  # =========================================================================
+  # Frontend -- nginx serving the built SPA and proxying to the API
+  # =========================================================================
+  frontend:
+    build:
+      # Repository root: the image needs both `frontend/` and `docker/nginx.conf`.
+      context: ..
+      dockerfile: frontend/Dockerfile
+      target: runtime
+      args:
+        # Empty = same origin. nginx proxies /api to the backend, so the browser
+        # never makes a cross-origin request and CORS is not involved.
+        VITE_API_BASE_URL: ""
+        VERSION: ${VERSION:-1.0.0-local}
+    image: urlshortener-frontend:local
+    container_name: urlshortener-frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-8080}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8080/healthz"]
+      <<: *healthcheck-defaults
+    logging: *default-logging
+    networks: [urlshortener]
+
+  # =========================================================================
+  # Optional: observability stack  (--profile observability)
+  # =========================================================================
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.111.0
+    container_name: urlshortener-otel-collector
+    profiles: [observability]
+    restart: unless-stopped
+    command: ["--config=/etc/otel/config.yaml"]
+    volumes:
+      - ../monitoring/otel-collector-config.yaml:/etc/otel/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317" # OTLP gRPC
+      - "127.0.0.1:4318:4318" # OTLP HTTP
+    depends_on:
+      - jaeger
+    logging: *default-logging
+    networks: [urlshortener]
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: urlshortener-jaeger
+    profiles: [observability]
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:16686:16686" # UI
+    logging: *default-logging
+    networks: [urlshortener]
+
+  prometheus:
+    image: prom/prometheus:v2.55.0
+    container_name: urlshortener-prometheus
+    profiles: [observability]
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    volumes:
+      - ../monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../monitoring/alerting-rules.yml:/etc/prometheus/alerting-rules.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    logging: *default-logging
+    networks: [urlshortener]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: urlshortener-grafana
+    profiles: [observability]
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ../monitoring/grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ../monitoring/grafana-dashboard-provider.yml:/etc/grafana/provisioning/dashboards/provider.yml:ro
+      - ../monitoring/grafana-dashboard.json:/var/lib/grafana/dashboards/urlshortener.json:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+    logging: *default-logging
+    networks: [urlshortener]
+
+  # =========================================================================
+  # Optional: Celery UI  (--profile tools)
+  # =========================================================================
+  flower:
+    image: mher/flower:2.0
+    container_name: urlshortener-flower
+    profiles: [tools]
+    restart: unless-stopped
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/1
+      FLOWER_PORT: "5555"
+      # Basic auth even locally: Flower can revoke and rerun tasks.
+      FLOWER_BASIC_AUTH: ${FLOWER_AUTH:-admin:admin}
+    ports:
+      - "127.0.0.1:5555:5555"
+    depends_on:
+      redis:
+        condition: service_healthy
+    logging: *default-logging
+    networks: [urlshortener]
+
+volumes:
+  postgres_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  urlshortener:
+    driver: bridge

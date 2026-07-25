@@ -1,0 +1,129 @@
+{{- if .Values.postgresql.enabled }}
+{{/*
+In-cluster PostgreSQL -- DEVELOPMENT AND REVIEW ENVIRONMENTS ONLY.
+
+What this does NOT give you, and why production must use RDS (see terraform/):
+
+  * no automated backups, no point-in-time recovery
+  * no failover -- one pod, one AZ, one node drain away from an outage
+  * no connection pooling (PgBouncer), no read replicas
+  * `emptyDir`-adjacent durability characteristics on many storage classes
+
+It exists so a reviewer can `helm install` and get a working environment in one
+command, which is genuinely valuable. Deploying it to production is not a
+trade-off, it is a mistake.
+
+A StatefulSet rather than a Deployment: stable network identity plus a
+PVC-per-replica through volumeClaimTemplates, which is the only shape that lets
+the pod reattach to *its own* data after a reschedule.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-postgresql
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgresql
+spec:
+  # Headless: gives each pod a stable DNS name and skips the kube-proxy hop.
+  clusterIP: None
+  ports:
+    - port: {{ .Values.postgresql.service.port }}
+      targetPort: postgresql
+      name: postgresql
+  selector:
+    {{- include "urlshortener.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: postgresql
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-postgresql
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgresql
+spec:
+  serviceName: {{ include "urlshortener.fullname" . }}-postgresql
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "urlshortener.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: postgresql
+  template:
+    metadata:
+      labels:
+        {{- include "urlshortener.labels" . | nindent 8 }}
+        app.kubernetes.io/component: postgresql
+    spec:
+      securityContext:
+        # The postgres image's own user.
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: postgresql
+          image: {{ .Values.postgresql.image }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgresql
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: {{ .Values.postgresql.auth.username | quote }}
+            - name: POSTGRES_DB
+              value: {{ .Values.postgresql.auth.database | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "urlshortener.secretName" . }}
+                  key: POSTGRES_PASSWORD
+            # The image refuses to initialise into a non-empty mount point.
+            # A subdirectory of the PVC keeps `lost+found` out of the way.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          resources:
+            {{- toYaml .Values.postgresql.resources | nindent 12 }}
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ .Values.postgresql.auth.username | quote }}]
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              # `-d` as well as `-U`: without the database name, pg_isready
+              # reports ready before the application database is created.
+              command:
+                - pg_isready
+                - -U
+                - {{ .Values.postgresql.auth.username | quote }}
+                - -d
+                - {{ .Values.postgresql.auth.database | quote }}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      {{- if not .Values.postgresql.persistence.enabled }}
+      volumes:
+        # Ephemeral storage: the database is wiped on every pod restart. Only
+        # ever appropriate for a throwaway CI environment.
+        - name: data
+          emptyDir: {}
+      {{- end }}
+  {{- if .Values.postgresql.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.postgresql.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.postgresql.persistence.size }}
+  {{- end }}
+{{- end }}

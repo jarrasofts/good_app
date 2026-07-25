@@ -1,0 +1,128 @@
+{{- if .Values.redis.enabled }}
+{{/*
+In-cluster Redis -- DEVELOPMENT AND REVIEW ENVIRONMENTS ONLY.
+
+Single node, no Sentinel, no cluster mode, no automatic failover. Production
+should use ElastiCache with Multi-AZ (see terraform/).
+
+The eviction policy is the setting most worth understanding here:
+
+    maxmemory-policy volatile-lru
+
+Redis holds three things for us -- the cache (db 0), the Celery broker (db 1)
+and Celery results (db 2). `allkeys-lru` would happily evict *queued click
+events* under memory pressure, silently losing analytics with no error anywhere.
+`volatile-lru` only evicts keys that carry a TTL, which is exactly the cache
+entries and rate-limit windows and never the broker's lists.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-redis
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  clusterIP: None
+  ports:
+    - port: {{ .Values.redis.service.port }}
+      targetPort: redis
+      name: redis
+  selector:
+    {{- include "urlshortener.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "urlshortener.fullname" . }}-redis
+  labels:
+    {{- include "urlshortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  serviceName: {{ include "urlshortener.fullname" . }}-redis
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "urlshortener.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: redis
+  template:
+    metadata:
+      labels:
+        {{- include "urlshortener.labels" . | nindent 8 }}
+        app.kubernetes.io/component: redis
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: redis
+          image: {{ .Values.redis.image }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: redis
+              containerPort: 6379
+          args:
+            - redis-server
+            # AOF with `everysec`: at most one second of writes lost on a crash.
+            # The cache is disposable, but the broker in db 1 is not.
+            - --appendonly
+            - "yes"
+            - --appendfsync
+            - everysec
+            - --maxmemory
+            - {{ .Values.redis.maxmemory | quote }}
+            - --maxmemory-policy
+            - {{ .Values.redis.maxmemoryPolicy | quote }}
+            - --dir
+            - /data
+            # Protected mode is redundant inside a NetworkPolicy-guarded
+            # namespace and blocks the health probes.
+            - --protected-mode
+            - "no"
+          resources:
+            {{- toYaml .Values.redis.resources | nindent 12 }}
+          livenessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      {{- if not .Values.redis.persistence.enabled }}
+      volumes:
+        - name: data
+          emptyDir: {}
+      {{- end }}
+  {{- if .Values.redis.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.redis.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.redis.persistence.size }}
+  {{- end }}
+{{- end }}
