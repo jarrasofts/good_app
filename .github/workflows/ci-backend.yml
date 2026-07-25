@@ -324,8 +324,20 @@ jobs:
           cache-to: type=gha,mode=max
           # An SBOM and provenance attestation: supply-chain requirements, and
           # the only way to answer "are we affected by CVE-X?" without rebuilding.
-          provenance: true
-          sbom: true
+          #
+          # Both are disabled on pull requests, and not for speed. Attestations
+          # turn the result into a manifest LIST, and a pull request build uses
+          # `load: true` to put the image into the local daemon rather than
+          # pushing it -- and the docker exporter cannot load a manifest list:
+          #
+          #   ERROR: failed to build: docker exporter does not currently
+          #          support exporting manifest lists
+          #
+          # The attestations still ship with every image that is actually
+          # published, because those are pushed to a registry, which handles
+          # manifest lists perfectly well.
+          provenance: ${{ github.event_name != 'pull_request' }}
+          sbom: ${{ github.event_name != 'pull_request' }}
 
       - name: Scan the image with Trivy
         uses: aquasecurity/trivy-action@v0.36.0
