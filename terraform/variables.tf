@@ -188,9 +188,25 @@ variable "db_max_allocated_storage" {
 }
 
 variable "db_engine_version" {
-  description = "PostgreSQL major.minor version."
+  description = <<-EOT
+    PostgreSQL version.
+
+    MAJOR VERSION ONLY ("16", not "16.4"). RDS then selects the latest
+    available minor, which is what `auto_minor_version_upgrade = true` would
+    move it to anyway -- so pinning a minor is false precision.
+
+    It is also actively fragile: AWS *removes* old minors as they age out. This
+    configuration originally pinned 16.4, which no longer exists in eu-west-1
+    (only 16.9+ remain), and the apply failed with
+
+        InvalidParameterCombination: Cannot find version 16.4 for postgres
+
+    after 8 minutes of provisioning. A major-version-only value cannot rot that
+    way. Pin a minor only when a specific patch is genuinely required, and
+    expect to revisit it.
+  EOT
   type        = string
-  default     = "16.4"
+  default     = "16"
 }
 
 variable "db_multi_az" {

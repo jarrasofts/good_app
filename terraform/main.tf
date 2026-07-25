@@ -235,10 +235,26 @@ module "eks" {
           # t3.medium caps out at 17 pods.
           ENABLE_PREFIX_DELEGATION = "true"
           WARM_PREFIX_TARGET       = "1"
-          # Required for the NetworkPolicy objects in the Helm chart to be
-          # enforced rather than silently ignored.
-          ENABLE_NETWORK_POLICY = "true"
         }
+        # NOTE: `ENABLE_NETWORK_POLICY` does NOT belong here and was rejected:
+        #
+        #   InvalidParameterException: ConfigurationValue provided in request is
+        #   not supported: [$.env.ENABLE_NETWORK_POLICY: is not defined in the
+        #   schema and the schema does not allow additional properties]
+        #
+        # The addon validates configuration_values against a published JSON
+        # schema, so an unrecognised key is a hard failure rather than a warning.
+        # Inspect what a given addon version accepts with:
+        #
+        #   aws eks describe-addon-configuration \
+        #     --addon-name vpc-cni --addon-version <v> --query configurationSchema
+        #
+        # NetworkPolicy enforcement is therefore NOT enabled on this cluster.
+        # That is acceptable here because the chart ships `networkPolicy.enabled:
+        # false` by default and the ephemeral profile does not turn it on -- but
+        # it means any NetworkPolicy applied to this cluster would be accepted by
+        # the API server and silently not enforced, which is worse than an error.
+        # Before relying on NetworkPolicy, confirm the CNI actually enforces it.
       })
     }
     aws-ebs-csi-driver = {
