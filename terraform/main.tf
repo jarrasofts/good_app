@@ -281,6 +281,23 @@ module "eks" {
       capacity_type  = var.node_capacity_type
       instance_types = var.node_instance_types
 
+      # An IAM role name_prefix is limited to 38 characters, and the module
+      # derives this one as "<node-group-name>-eks-node-group-". With the node
+      # group named after the cluster that is
+      #
+      #   urlshortener-development-general-eks-node-group-   = 48 chars
+      #
+      # which fails at plan time with a message that names the module's internal
+      # resource rather than anything in this file. Setting it explicitly keeps
+      # the node group name descriptive in the console while holding the role
+      # name well inside the limit:
+      #
+      #   urlshortener-development-ng-                       = 28 chars
+      #
+      # Anything deriving an IAM name from `local.name` needs this treatment
+      # once project_name + environment exceeds roughly 20 characters.
+      iam_role_name = "${var.project_name}-${var.environment}-ng"
+
       min_size     = var.node_group_min_size
       max_size     = var.node_group_max_size
       desired_size = var.node_group_desired_size

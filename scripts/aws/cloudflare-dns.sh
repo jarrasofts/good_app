@@ -22,9 +22,12 @@
 # teardown removes the record explicitly.
 #
 # CONFIGURATION (environment only -- none of this belongs in the repo)
-#   CLOUDFLARE_API_TOKEN   required. Scope it to Zone:DNS:Edit on ONE zone.
+#   CLOUDFLARE_API_TOKEN   required, OR CLOUDFLARE_API_TOKEN_FILE. Scope the
+#                          token to Zone:DNS:Edit on ONE zone.
 #                          Do NOT use a Global API Key: those carry full account
 #                          access and cannot be scoped or cheaply revoked.
+#   CLOUDFLARE_API_TOKEN_FILE  optional, default ~/.cloudflare-token. Read only
+#                          when the variable above is unset.
 #   CLOUDFLARE_ZONE        optional, e.g. example.com. Auto-detected otherwise.
 #   CLOUDFLARE_PROXIED     optional, default true. `true` puts the record behind
 #                          Cloudflare (orange cloud), which also gives you HTTPS
@@ -277,12 +280,35 @@ else:
 }
 
 # -----------------------------------------------------------------------------
+# Read the token from a file when it is not in the environment.
+#
+# This is the `*_FILE` convention Docker, Compose and systemd all use for
+# secrets, and it exists here for a practical reason: an environment variable
+# has to be set before a long-running process starts, whereas a file can appear
+# at any point before it is read. That lets a 25-minute infrastructure build run
+# in parallel with someone going off to mint an API token.
+#
+# It also keeps the token out of the process table and out of shell history --
+# both of which `CLOUDFLARE_API_TOKEN=... command` would expose.
+load_token_from_file() {
+    local file="${CLOUDFLARE_API_TOKEN_FILE:-$HOME/.cloudflare-token}"
+    [[ -r "$file" ]] || return 1
+
+    # Strip whitespace and any trailing newline an editor added; a token with a
+    # stray \n produces a 400 that reads like an invalid credential.
+    CLOUDFLARE_API_TOKEN="$(tr -d '[:space:]' < "$file")"
+    [[ -n "$CLOUDFLARE_API_TOKEN" ]] || return 1
+    export CLOUDFLARE_API_TOKEN
+}
+
 main() {
     local action="${1:-}"
 
     if [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
-        warn "CLOUDFLARE_API_TOKEN is not set -- skipping DNS management"
-        exit 2
+        load_token_from_file || {
+            warn "no CLOUDFLARE_API_TOKEN and no readable ${CLOUDFLARE_API_TOKEN_FILE:-$HOME/.cloudflare-token} -- skipping DNS"
+            exit 2
+        }
     fi
 
     case "$action" in
