@@ -199,6 +199,7 @@ jobs:
     permissions:
       contents: read
       id-token: write # OIDC federation to AWS -- no long-lived access keys
+      packages: read # the CI-built images on ghcr.io are private
     env:
       NAMESPACE: ${{ vars.K8S_NAMESPACE }}
       IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
@@ -396,6 +397,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      packages: read # the CI-built images on ghcr.io are private
     env:
       NAMESPACE: ${{ vars.K8S_NAMESPACE }}
       IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
