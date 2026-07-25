@@ -81,6 +81,15 @@ USER root
 RUN rm -f /etc/nginx/conf.d/default.conf
 
 COPY --chown=nginx:nginx docker/nginx.conf /etc/nginx/conf.d/default.conf
+# The security headers live in their own file because nginx has no macros and
+# they must be repeated in every static location -- `add_header` at server level
+# is silently cancelled by any location that defines its own. See the long note
+# in docker/nginx-security-headers.conf.
+#
+# NOT under conf.d/: everything there is auto-included into the `http` context,
+# which would apply these headers globally and reintroduce the duplicate-CSP
+# problem on proxied responses.
+COPY --chown=nginx:nginx docker/nginx-security-headers.conf /etc/nginx/security-headers.conf
 COPY --from=build --chown=nginx:nginx /app/dist /usr/share/nginx/html
 
 USER nginx
