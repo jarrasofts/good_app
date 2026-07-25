@@ -21,10 +21,6 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
-    paths:
-      - "backend/**"
-      - "contracts/**"
-      - ".github/workflows/ci-backend.yml"
   # Manual runs, for re-testing a dependency bump without an empty commit.
   workflow_dispatch:
 

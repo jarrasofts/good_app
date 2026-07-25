@@ -20,16 +20,16 @@ on:
   # published and every frontend pod would sit in ImagePullBackOff until
   # --atomic rolled the whole thing back.
   #
-  # The filter stays on pull_request, where nothing is deployed and the only
-  # cost of skipping is a few minutes of CI.
+  # There is no filter on pull_request either, for a different reason: this
+  # workflow's jobs are REQUIRED status checks on main. A filtered workflow does
+  # not report "skipped" to the branch -- it reports nothing at all, and a
+  # required check that never arrives leaves the pull request permanently
+  # blocked on a check it cannot run. The cost is a few CI minutes per PR; the
+  # alternative is a merge queue that silently deadlocks.
   push:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
-    paths:
-      - "frontend/**"
-      - "docker/nginx.conf"
-      - ".github/workflows/ci-frontend.yml"
   workflow_dispatch:
 
 concurrency:
