@@ -14,6 +14,21 @@ the explanation.** The explanation will make more sense, and occasionally the
 system will disagree with the document — at which point the system is right and
 the document needs a pull request.
 
+> **On the console instructions.** Most sections end with an *In the console*
+> table, because clicking through a thing you have just queried is a fast way to
+> build a mental map, and because a screenshot is sometimes the only artefact
+> someone else will accept. Two caveats, stated once:
+>
+> - **The CLI output is authoritative.** Consoles cache, scope to a region, and
+>   are redesigned without warning. When they disagree, believe the API.
+> - **These paths are the only part of this document not executed end to end**,
+>   because the environment they describe is created and destroyed on demand.
+>   Navigation labels drift; the resource names never do.
+>
+> Region matters more than anything else in the console: everything here is in
+> **eu-west-1 (Ireland)**, and a console set to another region shows an
+> empty account with no warning that it is lying to you.
+
 ---
 
 ## Contents
@@ -178,6 +193,26 @@ aws eks describe-cluster --name urlshortener-development \
 aws eks list-addons --cluster-name urlshortener-development --output table
 ```
 
+### In the console
+
+| To see | Go to | Look for |
+|--------|-------|----------|
+| The VPC and its three subnet tiers | **VPC → Your VPCs**, then **Subnets**, filtered by that VPC | nine subnets: public, private, database |
+| **That the database tier has no way out** | **VPC → Route tables** → the database subnets' table → *Routes* | only a `local` route. No `0.0.0.0/0`, no NAT — this is the console version of the experiment below |
+| The cluster | **EKS → Clusters → urlshortener-development** | *Overview* for version and endpoint |
+| Node group and instances | same cluster → **Compute** | one managed node group, 3 × t3.small, capacity type SPOT |
+| Add-ons | same cluster → **Add-ons** | coredns, kube-proxy, vpc-cni, **metrics-server** |
+| Who may reach the cluster | same cluster → **Access** | the access entries, including the GitHub deploy role |
+| The database | **RDS → Databases → urlshortener-development** → *Connectivity & security* | **Publicly accessible: No**, and a DB subnet group of database subnets |
+| The cache | **ElastiCache → Redis caches** | one `cache.t4g.micro` node |
+| The secret | **Secrets Manager → urlshortener-development/app-…** | *Retrieve secret value* shows the JSON keys |
+| The GitHub trust | **IAM → Roles → urlshortener-development-gha-deploy** → *Trust relationships* | the `sub` condition pinning repo and environment |
+| The identity provider | **IAM → Identity providers** | `token.actions.githubusercontent.com` |
+
+The route table is the one worth clicking. "Private" is not a checkbox anywhere
+— it is the *absence* of a default route, and seeing that absence in a table you
+would expect to be busy makes the design click faster than any diagram.
+
 ### Experiment — prove the database is private
 
 This is the most valuable five minutes in this document.
@@ -258,6 +293,31 @@ The worker's CPU request is 250m and that number is measured, not guessed: a
 Celery prefork pool with concurrency 4 costs ~136m *while completely idle*.
 HPA utilisation is a percentage **of the request**, so a 50m request would read
 as 272% at idle and scale to maximum on an empty queue.
+
+### In the console
+
+EKS shows live Kubernetes objects without kubectl: **EKS → Clusters →
+urlshortener-development → Resources**.
+
+| To see | Go to |
+|--------|-------|
+| The three Deployments and their replica counts | *Resources → Workloads → Deployments* |
+| Pods, with node placement and restart counts | *Resources → Workloads → Pods* |
+| The HPAs and their current targets | *Resources → Cluster → Horizontal Pod Autoscalers* |
+| The ConfigMap | *Resources → Config and secrets → ConfigMaps* |
+| The Ingress and its rules | *Resources → Service and networking → Ingresses* |
+| The load balancer the Ingress created | **EC2 → Load balancers** — an NLB, not in the EKS console at all |
+
+> **"Your current IAM principal doesn't have access to Kubernetes objects on
+> this cluster" is the expected message if you have not been granted access.**
+> It is the same authentication-versus-authorisation split as §2, surfacing in a
+> different place: you can see the cluster *exists* because that is an AWS API
+> call, and you cannot see inside it because that is a Kubernetes API call. The
+> fix is an access entry, not an IAM policy.
+
+Note what is **not** in the console: `helm history`, `helm get values`, the
+release revisions. Helm state lives in Secrets inside the namespace, and no AWS
+screen renders it. §4 is CLI-only for that reason.
 
 ### Experiment — watch a self-healing rollout
 
@@ -406,6 +466,22 @@ mean something new after you deployed it. It is also why the pipeline checks
 whether a tag already exists before promoting — re-running a deploy is normal
 and must not fail.
 
+### In the console
+
+**ECR → Repositories → urlshortener-backend → Images.**
+
+| To see | Look for |
+|--------|----------|
+| What has been promoted | one row per tag, each `sha-<commit>` — paste a tag into `git log` and you have the commit |
+| That tags cannot be reused | repository → *Edit* → **Tag immutability: Immutable** |
+| Vulnerability findings | the *Scan status* column, populated because scan-on-push is enabled |
+| Which image is actually deployed | compare the digest here with the digest on the running pod (`kubectl get pod -o jsonpath='{..imageID}'`) |
+
+Comparing **digests** rather than tags is the habit worth forming. A tag is a
+label someone chose; the digest is what is running. Here they cannot drift apart
+because the registry rejects a re-push — but that guarantee is exactly what most
+registries do not give you by default.
+
 ### Promotion, not rebuilding
 
 CI builds once and pushes to ghcr.io. The deploy **copies the manifest** into
@@ -463,6 +539,25 @@ gh run watch $(gh run list --workflow=Deploy --limit 1 --json databaseId --jq '.
 gh workflow run Deploy -f action=deploy   -f environment=staging
 gh workflow run Deploy -f action=rollback -f environment=staging
 ```
+
+### In the GitHub UI
+
+| To see | Go to |
+|--------|-------|
+| Every run, and why one was skipped | **Actions** → pick a workflow in the left sidebar |
+| What a deploy actually did | a Deploy run → the **Summary** page — the job writes image tag, commit, URL and previous revision there deliberately, so this is readable without opening logs |
+| Which commit is live in an environment | **Actions → Environments → staging**, or the *Deployments* entry on the repository home page |
+| The environment's secrets and variables | **Settings → Environments → staging** — names and last-updated only; values are write-only, including for you |
+| That CI is enforcing rather than advisory | **Settings → Branches** (or **Rules → Rulesets**) → the rule on `main` |
+| Why a pull request is blocked | the PR's **Checks** tab, and the merge box listing which required checks have not reported |
+
+The Summary page is the one to know. `$GITHUB_STEP_SUMMARY` is where the deploy
+job records what it did, so the answer to "what shipped, and when" is one click
+rather than a log search.
+
+> A **skipped** Deploy run is a normal outcome, not a failure. Open it and the
+> `Check for cluster configuration` job will say the deploy secrets are absent —
+> which is exactly what you should see when no environment is provisioned.
 
 ### How the pipeline authenticates
 
@@ -587,6 +682,22 @@ curl -sI https://short.jarrasoft.co.uk/ | grep -iE "server|cf-|strict-transport"
 bash scripts/aws/cloudflare-dns.sh get short.jarrasoft.co.uk
 ```
 
+### In the Cloudflare dashboard
+
+Select the zone (`jarrasoft.co.uk`), then:
+
+| To see | Go to | Look for |
+|--------|-------|----------|
+| The record pointing at AWS | **DNS → Records** | a `CNAME` for `short` whose target is the NLB hostname |
+| **That the proxy is on** | same row | the cloud icon is **orange**, not grey. Grey means DNS-only: traffic bypasses Cloudflare entirely and hits the NLB directly over plain HTTP |
+| Why the origin never sees HTTPS | **SSL/TLS → Overview** | encryption mode **Flexible** — this single setting is why `hstsEnabled` is false and why ssl-redirect must stay off |
+| Whether traffic is actually being proxied | **Analytics & Logs → Traffic** | requests appear here only for proxied records |
+
+The orange cloud is the highest-leverage toggle in the whole system. Off, and
+you lose TLS termination, the CDN, and one of the two `X-Forwarded-For` hops the
+application is configured to expect — so `trustedProxyHops: 2` becomes wrong and
+rate limiting starts keying on the wrong address.
+
 ### Two traps worth understanding
 
 **1. Trusted proxy hops.** The app counts `X-Forwarded-For` entries from the
@@ -677,6 +788,24 @@ nodes (3 × spot)   ~$0.015/hr
 This profile is designed to be **destroyed**, not left running. The saving comes
 entirely from the hours it does not exist.
 
+### In the console
+
+| To see | Go to |
+|--------|-------|
+| What today is costing | **Billing and Cost Management → Cost Explorer**, group by *Service* |
+| Yesterday's actual bill | **Billing → Bills**, expand by service |
+| Whether the teardown really worked | **Billing → Cost Explorer** the following day: a nonzero figure means something survived |
+| A quick sweep for survivors | **Resource Groups → Tag Editor**, region eu-west-1, all resource types, tag `Name = urlshortener-development` |
+
+Two console habits worth having after any teardown, because both bill quietly
+and neither is obvious from a resource list: **EC2 → Elastic IPs** (charged when
+*not* attached to anything) and **EC2 → Volumes** (charged whether attached or
+not). `teardown.sh` audits both, but the console is where you look when you want
+to be certain rather than told.
+
+Cost Explorer data lags by up to 24 hours, so "the graph still shows spend" the
+hour after a teardown is expected and not evidence of a leak.
+
 ```bash
 # stop everything
 APP_HOSTNAME=short.jarrasoft.co.uk ./scripts/aws/teardown.sh eu-west-1
@@ -710,6 +839,8 @@ gh variable list --env staging
 | What does it cost right now? | AWS Cost Explorer, or the table in §10 |
 | Why was it built this way? | [ADR.md](ADR.md) |
 | It is broken at 3am | [runbook.md](runbook.md) |
+| I want to click, not type | the *In the console* table in the section you are reading |
+| Can I learn this without deploying? | yes — [local-runbook.md](local-runbook.md) |
 
 `verify-deployment.sh` is the best single command in the repository: it checks
 20 architectural claims against the live system, including that RDS is
