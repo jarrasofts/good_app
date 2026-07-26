@@ -67,6 +67,35 @@ ran against AWS:
 make smoke
 ```
 
+## First five minutes — just use it
+
+Before any internals. Open **http://localhost:8080**, paste a long URL, and
+shorten it. Click the result. Then open
+**http://localhost:8080/analytics** and enter the key
+`local-dev-admin-key-change-me` — your click is there.
+
+That is the entire product. Everything below explains how it holds together.
+
+The same thing from a terminal, which is worth doing once because the rest of
+this document builds on it:
+
+```bash
+SHORT=$(curl -s -X POST localhost:8000/api/links \
+  -H 'content-type: application/json' \
+  -d '{"long_url":"https://example.com/hello"}' \
+  | python -c "import json,sys;print(json.load(sys.stdin)['short_code'])")
+
+echo "created: http://localhost:8080/$SHORT"
+curl -s -o /dev/null -w "redirect: %{http_code} -> %{redirect_url}\n" "localhost:8080/$SHORT"
+```
+
+> The field is `long_url`, not `target_url`. Unknown fields are **rejected**
+> rather than ignored, so a typo returns 422 and tells you exactly which field
+> it did not recognise. Try it.
+
+Poke at the API interactively at **http://localhost:8000/docs** — every
+endpoint, every schema, with a working "Try it out" button.
+
 ## Everyday commands
 
 ```bash
@@ -81,77 +110,138 @@ make down            # stop, keep the data volumes
 make clean           # stop AND delete the data volumes
 ```
 
-## Experiment 1 — watch the cache do its job
+---
 
-The redirect path is cache-aside ([ADR-002](ADR.md)). Prove it rather than
-believe it.
+## See what just happened
 
-```bash
-SHORT=$(curl -s -X POST localhost:8000/api/links \
-  -H 'content-type: application/json' \
-  -d '{"long_url":"https://example.com/cache-demo"}' \
-  | python -c "import json,sys;print(json.load(sys.stdin)['short_code'])")
-
-# the field is long_url. The API rejects unknown fields outright, so a typo
-# fails loudly with a 422 instead of being silently ignored.
-
-# first hit populates the cache, subsequent hits are served from it
-for i in 1 2 3; do
-  curl -s -o /dev/null -w "  %{http_code} in %{time_total}s\n" "localhost:8080/$SHORT"
-done
-
-# see the key
-docker compose exec redis redis-cli --scan --pattern 'link:*'
-```
-
-Then in Prometheus (http://localhost:9090/graph):
-
-```promql
-rate(urlshortener_cache_operations_total{result="hit"}[5m])
-  / rate(urlshortener_cache_operations_total[5m])
-```
-
-## Experiment 2 — negative caching
-
-Unknown codes are cached too, so a scan for valid codes never reaches
-PostgreSQL ([ADR-010](ADR.md)).
+This is the part that does not exist in the cloud deployment, and the main
+reason to run locally at all. Make some traffic first, or every panel is
+honestly empty:
 
 ```bash
-for i in $(seq 1 20); do curl -s -o /dev/null "localhost:8080/nope$i"; done
-for i in $(seq 1 20); do curl -s -o /dev/null "localhost:8080/nope$i"; done  # again
-
-# A miss is stored under the SAME `link:` prefix as a hit, with a sentinel
-# value -- not under a separate keyspace. Worth knowing before you go hunting
-# for a `missing:*` pattern that does not exist.
-docker compose exec redis redis-cli --scan --pattern 'link:nope*' | head -3
-docker compose exec redis redis-cli get "link:nope1" | cat -v   # ^@__miss__
+make load-test       # k6
 ```
 
-The distinction is visible in the metrics, where a negative hit is its own
-label value rather than being counted as a hit:
+### Grafana — is it healthy?
+
+http://localhost:3000 (admin/admin). The dashboard and the Prometheus
+datasource are both provisioned from
+[monitoring/](../monitoring/), so there is nothing to click through on first
+run. Start here: request rate, error rate, latency, cache behaviour, queue
+depth — the four questions you actually ask about a running service.
+
+### Jaeger — where did the time go?
+
+http://localhost:16686. Choose service `urlshortener-api`, find a
+`POST /api/links` trace, and expand it. The PostgreSQL and Redis calls appear
+as child spans with their own timings, so "the API is slow" becomes "the
+database call took 40ms of the 45ms" in about ten seconds.
+
+### Flower — what is the queue doing?
+
+http://localhost:5555. Click a short link, then watch the task arrive, run and
+complete. Clicks are recorded asynchronously, and this is the clearest view of
+that you will get anywhere.
+
+### Prometheus — ask it yourself
+
+http://localhost:9090. Two queries worth knowing before any others:
 
 ```promql
-rate(urlshortener_cache_operations_total{result="negative"}[5m])
+# request rate by endpoint
+sum by (handler) (rate(http_requests_total[1m]))
+
+# p95 latency
+histogram_quantile(0.95, sum by (le, handler) (rate(http_request_duration_seconds_bucket[5m])))
 ```
 
-## Experiment 3 — the asynchronous click pipeline
+Then look at **Status → Rules** for the alerts loaded from
+[monitoring/alerting-rules.yml](../monitoring/alerting-rules.yml). Read that
+file properly at some point: each alert documents *why it fires* and *what to
+do about it*, which most alert definitions leave out.
+
+### Follow one request through everything
+
+```bash
+ID="learn-$(date +%s)"
+curl -s -o /dev/null -H "X-Request-ID: $ID" localhost:8080/api/links \
+  -H 'content-type: application/json' -d '{"long_url":"https://example.com/trace"}'
+docker compose logs --no-log-prefix backend celery_worker | grep "$ID"
+```
+
+One identifier, two services. That is the whole point of the correlation-ID
+middleware, and it is the first thing you reach for in an incident.
+
+---
+
+## Going deeper
+
+Four experiments, in the order the questions tend to occur to you. Each one
+demonstrates a decision recorded in [ADR.md](ADR.md), and each takes a couple
+of minutes.
+
+### 1. Why was the redirect so fast? — the async click pipeline
 
 The redirect returns *before* the click is recorded ([ADR-003](ADR.md)).
+Recording it inline would put a database write on the hot path of the one
+operation that has to be instant.
 
 ```bash
 curl -s -o /dev/null -w "redirect returned in %{time_total}s\n" "localhost:8080/$SHORT"
 docker compose logs celery_worker --tail 20 | grep -i click
 ```
 
-Open **Flower** at http://localhost:5555 and watch the task arrive, execute and
-complete. This is the clearest view of the queue you will get anywhere — there
-is no Flower in the cloud deployment.
+The log line lands *after* the redirect already returned. Flower shows the same
+thing as a task moving through the queue.
 
-## Experiment 4 — rate limiting, and what happens when Redis dies
+### 2. Why is the second hit faster? — cache-aside
 
-The limiter is a sliding window in Redis and it **fails open** on purpose
+The redirect path reads Redis first and falls back to PostgreSQL
+([ADR-002](ADR.md)).
+
+```bash
+for i in 1 2 3; do
+  curl -s -o /dev/null -w "  %{http_code} in %{time_total}s\n" "localhost:8080/$SHORT"
+done
+
+docker compose exec redis redis-cli --scan --pattern 'link:*'
+```
+
+The hit ratio, which is the number that decides whether the cache is earning
+its keep:
+
+```promql
+rate(urlshortener_cache_operations_total{result="hit"}[5m])
+  / rate(urlshortener_cache_operations_total[5m])
+```
+
+### 3. What stops someone scanning for valid codes? — negative caching
+
+Unknown codes are cached too ([ADR-010](ADR.md)), so a scan is absorbed by
+Redis instead of becoming one database query per guess.
+
+```bash
+for i in $(seq 1 20); do curl -s -o /dev/null "localhost:8080/nope$i"; done
+for i in $(seq 1 20); do curl -s -o /dev/null "localhost:8080/nope$i"; done  # again
+
+# A miss is stored under the SAME `link:` prefix as a hit, with a sentinel
+# value -- not in a separate keyspace. Worth knowing before you go hunting for
+# a `missing:*` pattern that does not exist.
+docker compose exec redis redis-cli --scan --pattern 'link:nope*' | head -3
+docker compose exec redis redis-cli get "link:nope1" | cat -v   # ^@__miss__
+```
+
+A negative hit is its own label value rather than being counted as a hit:
+
+```promql
+rate(urlshortener_cache_operations_total{result="negative"}[5m])
+```
+
+### 4. What happens when Redis dies? — rate limiting that fails open
+
+The limiter is a sliding window in Redis, and it **fails open** on purpose
 ([ADR-008](ADR.md)): if the cache dies, the service keeps serving rather than
-returning 429 to everybody.
+returning 429 to everyone.
 
 ```bash
 # trip the limit
@@ -166,70 +256,12 @@ curl -s -o /dev/null -w "with Redis down: %{http_code}\n" localhost:8080/health
 docker compose start redis
 ```
 
-Then look at the metric that tells you it happened — this is the one you would
-alert on, because failing open is safe but must never be silent:
+Failing open is the right trade here, but it must never be silent — so it has
+its own metric, and that metric has its own alert:
 
 ```promql
 rate(urlshortener_rate_limit_decisions_total{decision="failed_open"}[5m])
 ```
-
-## Observability, properly
-
-### Grafana
-
-http://localhost:3000 (admin/admin). The dashboard is provisioned from
-[monitoring/grafana-dashboard.json](../monitoring/grafana-dashboard.json), and
-the Prometheus datasource from
-[monitoring/grafana-datasources.yml](../monitoring/grafana-datasources.yml) —
-nothing to click through on first run.
-
-Generate traffic first, or every panel is honestly empty:
-
-```bash
-make load-test       # k6
-```
-
-### Prometheus
-
-http://localhost:9090. Useful starting queries:
-
-```promql
-# request rate by endpoint
-sum by (handler) (rate(http_requests_total[1m]))
-
-# p95 latency
-histogram_quantile(0.95, sum by (le, handler) (rate(http_request_duration_seconds_bucket[5m])))
-
-# clicks that never reached the queue
-rate(urlshortener_click_events_dispatched_total{status="failed"}[5m])
-
-# short-code collisions — should be nearly zero (ADR-005)
-rate(urlshortener_short_code_collisions_total[30m])
-```
-
-Check **Status → Rules** to see the alerts loaded from
-[monitoring/alerting-rules.yml](../monitoring/alerting-rules.yml). Read that
-file: each alert documents *why it fires* and *what to do*, which most alert
-definitions omit.
-
-### Jaeger
-
-http://localhost:16686. Select service `urlshortener-api`, find a
-`POST /api/links` trace, and expand it — the PostgreSQL and Redis calls appear
-as child spans with their own timings. This is the fastest way to answer "where
-did the time actually go" for a single request.
-
-### Following one request across everything
-
-```bash
-ID="learn-$(date +%s)"
-curl -s -o /dev/null -H "X-Request-ID: $ID" localhost:8080/api/links \
-  -H 'content-type: application/json' -d '{"long_url":"https://example.com/trace"}'
-docker compose logs --no-log-prefix backend celery_worker | grep "$ID"
-```
-
-One identifier, both services. That is the whole point of the correlation-ID
-middleware.
 
 ---
 
