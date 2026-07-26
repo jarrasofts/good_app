@@ -1,0 +1,41 @@
+# =============================================================================
+# Local kind cluster for running the chart on real Kubernetes.
+#
+#   kind create cluster --config k8s/kind/cluster.yaml --wait 120s
+#
+# Both settings below are load-bearing. A default `kind create cluster` produces
+# a cluster the application cannot be reached on, and the reasons are not
+# obvious from the symptoms.
+# =============================================================================
+
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: urlshortener
+
+nodes:
+  - role: control-plane
+
+    # ingress-nginx's kind manifest selects `ingress-ready=true` and tolerates
+    # the control-plane taint. Without this label the controller pod sits
+    # Pending forever with "0/1 nodes are available: node(s) didn't match Pod's
+    # node affinity/selector" -- which reads like a resource problem and is not.
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
+
+    # kind runs the whole cluster inside a container, so there is no route from
+    # the host to a Service unless a port is mapped in explicitly. Without this,
+    # http://localhost:8080 simply refuses the connection and the cluster looks
+    # broken when it is merely unreachable.
+    #
+    # 8080 rather than 80: binding privileged ports is inconsistent across
+    # platforms, and 80 is frequently already taken. Change hostPort here if
+    # 8080 is busy on your machine -- but note that the Compose stack also uses
+    # 8080, so the two cannot run at the same time either way.
+    extraPortMappings:
+      - containerPort: 80
+        hostPort: 8080
+        protocol: TCP

@@ -163,6 +163,29 @@ load-test: ## k6 load test against the local stack (uses Docker if k6 is not ins
 			grafana/k6 run - < scripts/load-test.js; \
 	fi
 
+KIND_CLUSTER ?= urlshortener
+INGRESS_NGINX_VERSION ?= controller-v1.15.1
+
+kind-up: ## Create a local kind cluster with an ingress controller
+	kind create cluster --config k8s/kind/cluster.yaml --wait 120s
+	kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/$(INGRESS_NGINX_VERSION)/deploy/static/provider/kind/deploy.yaml
+	kubectl wait -n ingress-nginx --for=condition=ready pod \
+		--selector=app.kubernetes.io/component=controller --timeout=180s
+
+kind-deploy: ## Build, side-load and deploy the chart onto the kind cluster
+	bash scripts/kind-deploy.sh
+
+kind-metrics: ## Install metrics-server so the HPAs report real numbers
+	kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+	@# kind's kubelet serving certificates are self-signed for the node IP, so
+	@# without this the scraper never becomes ready and every HPA reads <unknown>.
+	kubectl -n kube-system patch deployment metrics-server --type=json \
+		-p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+	kubectl -n kube-system rollout status deployment/metrics-server --timeout=180s
+
+kind-down: ## Delete the kind cluster and everything in it
+	kind delete cluster --name $(KIND_CLUSTER)
+
 helm-lint: ## Lint the Helm chart against every values file
 	helm lint k8s/helm/urlshortener --strict
 	helm lint k8s/helm/urlshortener --strict --values k8s/helm/urlshortener/values-staging.yaml

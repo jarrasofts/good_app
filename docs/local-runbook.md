@@ -348,100 +348,68 @@ in-cluster StatefulSets.
 Everything from [Install these first](#install-these-first) applies, plus
 `kubectl`, `helm` and `kind` from the Mode B table there.
 
-## 1. A cluster that can do ingress
-
-kind runs Kubernetes inside a container, so a host port must be mapped in or
-nothing you type in a browser reaches it. Save as `kind-config.yaml`:
-
-```yaml
-kind: Cluster
-apiVersion: kind.x-k8s.io/v1alpha4
-name: urlshortener
-nodes:
-  - role: control-plane
-    # ingress-nginx's kind manifest schedules onto a node with this label and
-    # tolerates the control-plane taint. Without it the controller stays Pending.
-    kubeadmConfigPatches:
-      - |
-        kind: InitConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "ingress-ready=true"
-    extraPortMappings:
-      - containerPort: 80
-        hostPort: 8080
-        protocol: TCP
-```
+## The short version
 
 ```bash
-kind create cluster --config kind-config.yaml --wait 120s
+make kind-up        # cluster + ingress controller
+make kind-deploy    # build, side-load, install, migrate — prints the admin key
+make kind-metrics   # optional: metrics-server, so the HPAs report real numbers
+make kind-down      # delete everything
+```
+
+That is the whole thing. The rest of this section explains what those four
+targets do and why each step is shaped the way it is — worth reading once,
+because three of the steps exist to work around something non-obvious.
+
+## 1. The cluster — `make kind-up`
+
+kind runs Kubernetes inside a container, which creates two problems that a
+default `kind create cluster` does not solve. Both are handled by
+[k8s/kind/cluster.yaml](../k8s/kind/cluster.yaml):
+
+- **Nothing you type in a browser reaches the cluster** unless a host port is
+  mapped in. The config maps host `8080` to the node's `80`.
+- **ingress-nginx will not schedule.** Its kind manifest selects
+  `ingress-ready=true` and tolerates the control-plane taint; without that
+  label the controller sits Pending with a node-affinity message that reads
+  like a resource shortage and is not.
+
+The target then installs ingress-nginx and waits for it.
+
+```bash
+make kind-up
 kubectl config current-context     # kind-urlshortener
 ```
 
-## 2. Build the images and side-load them
+## 2. Images and deployment — `make kind-deploy`
 
-There is no registry. Images are pushed straight into the node's containerd.
+Wraps [scripts/kind-deploy.sh](../scripts/kind-deploy.sh). Three things happen,
+each with a wrinkle.
 
-```bash
-docker compose -f docker/docker-compose.yml build backend frontend
+**Images are side-loaded, because there is no registry.** They are retagged to
+`local/urlshortener-{backend,frontend}:local` to match what the chart composes
+from `{registry}/{repository}-{component}:{tag}`, then pushed straight into the
+node's containerd.
 
-# The chart composes {registry}/{repository}-{component}:{tag}, so retag to
-# match what values-kind.yaml expects.
-docker tag urlshortener-backend:local  local/urlshortener-backend:local
-docker tag urlshortener-frontend:local local/urlshortener-frontend:local
+> **`imagePullPolicy: IfNotPresent` is load-bearing.** Nothing named `local`
+> resolves as a registry. With `Always`, every pod fails with ImagePullBackOff.
 
-kind load docker-image local/urlshortener-backend:local \
-                      local/urlshortener-frontend:local --name urlshortener
-```
+**The install happens in two phases, and this is not a quirk of the script.**
+The migration Job is a `pre-install` hook, and Helm runs those *before* the
+chart's ordinary manifests — including the PostgreSQL StatefulSet the migration
+needs to connect to. On a fresh cluster the hook has nothing to migrate against
+and the release fails. So it installs once with `migrations.enabled=false`, then
+immediately upgrades with them on, where the `pre-upgrade` hook finds a live
+database.
 
-> **`imagePullPolicy: IfNotPresent` is load-bearing.** There is no registry
-> called `local`. With `Always`, every pod fails with ImagePullBackOff.
+In AWS the question never arises: RDS exists long before Helm runs. It is the
+same class of problem that forced the ConfigMap and Secret to become
+`hook-weight: -10` hooks on EKS.
 
-## 3. Ingress controller
+**Re-running is safe.** The script reuses the existing admin key instead of
+generating a new one, so the credential it printed the first time keeps working.
 
-```bash
-kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.15.1/deploy/static/provider/kind/deploy.yaml
-kubectl wait -n ingress-nginx --for=condition=ready pod \
-  --selector=app.kubernetes.io/component=controller --timeout=180s
-```
-
-## 4. Install the chart — in two steps, and here is why
-
-```bash
-helm install urlshortener k8s/helm/urlshortener \
-  --namespace urlshortener --create-namespace \
-  --values k8s/helm/urlshortener/values-kind.yaml \
-  --set migrations.enabled=false \
-  --wait --timeout 8m
-```
-
-**Migrations are disabled for the first install, deliberately.** The migration
-Job is a `pre-install` hook, and a `pre-install` hook runs *before* the chart's
-regular manifests — including the PostgreSQL StatefulSet it needs to connect
-to. On a fresh install with an in-cluster database the hook has nothing to
-migrate against and the release fails.
-
-In AWS this never arises: RDS already exists before Helm runs. It is the same
-class of problem that made the ConfigMap and Secret into `hook-weight: -10`
-hooks for the EKS deployment.
-
-So run the migration as an *upgrade*, where the database is already up:
-
-```bash
-ADMIN_KEY=$(openssl rand -base64 48 | tr -d '\n/+=' | head -c 48)
-SALT=$(openssl rand -base64 32 | tr -d '\n/+=' | head -c 32)
-
-helm upgrade urlshortener k8s/helm/urlshortener -n urlshortener \
-  --values k8s/helm/urlshortener/values-kind.yaml \
-  --set migrations.enabled=true \
-  --set secrets.data.adminApiKey="$ADMIN_KEY" \
-  --set secrets.data.ipHashSalt="$SALT" \
-  --wait --timeout 8m
-
-echo "$ADMIN_KEY"     # you will want this for the analytics endpoint
-```
-
-Verify the hook's *effect*, because a successful hook Job deletes itself:
+Verify the hook's *effect*, since a successful hook Job deletes itself:
 
 ```bash
 kubectl -n urlshortener exec urlshortener-postgresql-0 -- \
@@ -449,11 +417,13 @@ kubectl -n urlshortener exec urlshortener-postgresql-0 -- \
 # alembic_version | click_events | links
 ```
 
-## 5. Use it
+## 3. Use it
+
+`make kind-deploy` prints the admin key and the exact command to verify:
 
 ```bash
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/health
-ADMIN_API_KEY="$ADMIN_KEY" ./scripts/smoke-test.sh http://localhost:8080
+ADMIN_API_KEY='<the key it printed>' ./scripts/smoke-test.sh http://localhost:8080
 ```
 
 Expect **24 passed**. The cloud run reports 25 — the extra check is "HSTS is
@@ -474,23 +444,25 @@ enabled", which Cloudflare adds. There is no Cloudflare here.
 >   -H 'Host: localhost' http://host.docker.internal:8080/health
 > ```
 
-## 6. Optional: make the HPAs work
+## 4. Optional: make the HPAs work
 
 ```bash
-kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
-
-# kind's kubelet serving certificates are self-signed for the node IP, so the
-# scraper must be told to skip verification -- otherwise metrics-server never
-# becomes ready and every HPA reads <unknown> forever.
-kubectl -n kube-system patch deployment metrics-server --type=json \
-  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
-kubectl -n kube-system rollout status deployment/metrics-server
+make kind-metrics    # installs metrics-server, patched for kind
 
 helm upgrade urlshortener k8s/helm/urlshortener -n urlshortener \
   --values k8s/helm/urlshortener/values-kind.yaml \
   --reuse-values \
   --set backend.autoscaling.enabled=true --set worker.autoscaling.enabled=true
 ```
+
+The patch matters: kind's kubelet serving certificates are self-signed for the
+node IP, so without `--kubelet-insecure-tls` the scraper never becomes ready and
+every HPA reads `<unknown>` forever.
+
+The autoscaling **bounds** come from `values-kind.yaml` (1–3 backend, 1–2
+worker), not from the chart defaults. That is deliberate: enabling autoscaling
+without them inherits the production defaults — `maxReplicas: 20` — onto a
+single-node cluster.
 
 Then read the real numbers — **not** from `kubectl get hpa`, whose TARGETS
 column contains spaces and is easy to mangle with `awk`:
@@ -542,7 +514,7 @@ kubectl -n urlshortener get pods
 ## Tear it down
 
 ```bash
-kind delete cluster --name urlshortener
+make kind-down
 ```
 
 Everything goes: cluster, volumes, images in the node. Nothing to audit and
