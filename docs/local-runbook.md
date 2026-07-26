@@ -35,6 +35,41 @@ cluster you can safely break.
 
 ---
 
+## Install these first
+
+Get these in place before starting; the rest of the document assumes them.
+
+### Both modes
+
+| Tool | Check | Windows | macOS |
+|------|-------|---------|-------|
+| **Docker** | `docker version` | Docker Desktop | Docker Desktop |
+| **make** | `make --version` | `winget install ezwinports.make` | preinstalled |
+| **Python** | `python --version` | `winget install Python.Python.3.12` | preinstalled |
+
+Give Docker at least **4 GB** of memory — Settings → Resources on Docker
+Desktop. Below that the stack starts and then dies in ways that look like
+application bugs.
+
+### Mode B only
+
+| Tool | Check | Windows | macOS |
+|------|-------|---------|-------|
+| **kubectl** | `kubectl version --client` | `winget install Kubernetes.kubectl` | `brew install kubectl` |
+| **helm** | `helm version` | `winget install Helm.Helm` | `brew install helm` |
+| **kind** | `kind version` | `winget install Kubernetes.kind` | `brew install kind` |
+
+### Optional
+
+`k6` for the real load test — `make load-test` runs it in Docker if it is not
+installed, so you do not need it. `jq` makes structured logs readable.
+
+> **On Windows, a freshly installed tool will not appear in a terminal that was
+> already open.** PATH changes do not propagate into running processes. Close
+> the terminal and open a new one before concluding an install failed.
+
+---
+
 # A. Docker Compose
 
 ## Start it
@@ -53,18 +88,7 @@ full tour below run everything:
 docker compose --profile observability --profile tools up --build -d
 ```
 
-> **No `make`?** It is not installed by default on Windows and Git Bash does not
-> provide it. Every target is a thin wrapper, so use the command directly:
->
-> | Instead of | Run |
-> |---|---|
-> | `make up` | `docker compose up --build -d` |
-> | `make up-obs` | `docker compose --profile observability up --build -d` |
-> | *(+ Flower)* | `docker compose --profile observability --profile tools up --build -d` |
-> | `make ps` / `make logs` | `docker compose ps` / `docker compose logs -f` |
-> | `make down` / `make clean` | `docker compose down` / `docker compose down -v` |
-> | `make smoke` | `bash scripts/smoke-test.sh http://localhost:8080` |
-> | `make traffic` | `bash scripts/generate-traffic.sh http://localhost:8080 30` |
+`make help` lists every target.
 
 `make up` starts just the application; `up-obs` adds the observability stack.
 `.env` sets `COMPOSE_FILE=docker/docker-compose.yml`, which is why a bare
@@ -79,7 +103,7 @@ docker compose --profile observability --profile tools up --build -d
 | http://localhost:3000 | **Grafana** | admin / admin |
 | http://localhost:9090 | **Prometheus** | queries and alert rules |
 | http://localhost:16686 | **Jaeger** | distributed traces |
-| http://localhost:5555 | **Flower** | Celery queue and workers — needs `--profile tools` |
+| http://localhost:5555 | **Flower** | Celery queue — admin/admin, needs `--profile tools` |
 
 Verify the whole path in one command — the same script the deployment pipeline
 ran against AWS:
@@ -87,6 +111,11 @@ ran against AWS:
 ```bash
 make smoke
 ```
+
+> If `make smoke` fails at "link creation returned 429", you have simply used up
+> the write budget: the limiter allows 20 writes per 60-second window, and
+> `make traffic` or a burst of experiments will exhaust it. Wait a minute. The
+> rate limiter working is not the rate limiter broken.
 
 ## First five minutes — just use it
 
@@ -140,8 +169,7 @@ reason to run locally at all. Make some traffic first, or every panel is
 honestly empty:
 
 ```bash
-make traffic                          # ~30s of redirects, misses, writes and queries
-# or: bash scripts/generate-traffic.sh http://localhost:8080 30
+make traffic         # ~30s of redirects, misses, writes and queries
 ```
 
 That is a traffic *generator*, not a load test — it depends on nothing but
@@ -173,9 +201,14 @@ database call took 40ms of the 45ms" in about ten seconds.
 
 ### Flower — what is the queue doing?
 
-http://localhost:5555, if you started the `tools` profile. Click a short link,
-then watch the task arrive, run and complete. Clicks are recorded
-asynchronously, and this is the clearest view of that you will get anywhere.
+http://localhost:5555, if you started the `tools` profile. It asks for
+credentials — **admin / admin**, set by `FLOWER_AUTH` in `.env`. Basic auth is
+on even locally because Flower can revoke and re-run tasks; an unauthenticated
+port that does that is not something to leave lying around.
+
+Click a short link, then watch the task arrive, run and complete. Clicks are
+recorded asynchronously, and this is the clearest view of that you will get
+anywhere.
 
 ### Prometheus — ask it yourself
 
@@ -190,9 +223,16 @@ histogram_quantile(0.95, sum by (le, handler) (rate(http_request_duration_second
 ```
 
 Then look at **Status → Rules** for the alerts loaded from
-[monitoring/alerting-rules.yml](../monitoring/alerting-rules.yml). Read that
-file properly at some point: each alert documents *why it fires* and *what to
-do about it*, which most alert definitions leave out.
+[monitoring/alerting-rules.yml](../monitoring/alerting-rules.yml) — 13 of them,
+in 4 groups. Read that file properly at some point: each alert documents *why it
+fires* and *what to do about it*, which most alert definitions leave out.
+
+> **Status → Targets will show `postgres` and `redis` as DOWN, and that is
+> expected.** [monitoring/prometheus.yml](../monitoring/prometheus.yml) scrapes
+> `postgres-exporter:9187` and `redis-exporter:9121`, and neither exporter is
+> part of the Compose stack — the config anticipates them, nothing runs them.
+> `urlshortener-api` and `prometheus` are the two targets that matter and both
+> should be UP. Nothing you did caused this.
 
 ### Follow one request through everything
 
@@ -305,14 +345,8 @@ A real Kubernetes cluster in a container. Same chart, same templates, same
 probes, same migration hook as EKS — everything AWS provided is replaced by
 in-cluster StatefulSets.
 
-## Prerequisites
-
-Docker, `kubectl`, `helm`, and `kind`. Give Docker at least 4 GB.
-
-```bash
-# kind, if you do not have it (or: choco install kind / brew install kind)
-curl -Lo ./kind.exe https://github.com/kubernetes-sigs/kind/releases/latest/download/kind-windows-amd64
-```
+Everything from [Install these first](#install-these-first) applies, plus
+`kubectl`, `helm` and `kind` from the Mode B table there.
 
 ## 1. A cluster that can do ingress
 

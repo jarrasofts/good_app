@@ -47,7 +47,12 @@ up: ## Start the full stack (http://localhost:8080)
 	@echo "  Follow the logs with: make logs"
 
 up-obs: ## Start the stack plus Jaeger, Prometheus and Grafana
-	$(COMPOSE) --profile observability up --build -d
+	@# OTEL_ENABLED defaults to false, because the exporter retries against a
+	@# collector that does not exist in the plain `make up` stack. This target is
+	@# the one that starts the collector and Jaeger, so it is also the one that
+	@# should turn tracing on -- otherwise Jaeger comes up with no services in it
+	@# and looks broken.
+	OTEL_ENABLED=true $(COMPOSE) --profile observability up --build -d
 	@echo "  Jaeger ....... http://localhost:16686"
 	@echo "  Prometheus ... http://localhost:9090"
 	@echo "  Grafana ...... http://localhost:3000 (admin/admin)"

@@ -58,6 +58,13 @@ backend:
   replicaCount: 1
   autoscaling:
     enabled: false
+    # Bounds are set even though autoscaling is off, because turning it on later
+    # with `--set backend.autoscaling.enabled=true` would otherwise inherit the
+    # chart's production defaults -- maxReplicas 20, on a single-node cluster
+    # with one CPU's worth of headroom. They would sit Pending rather than break
+    # anything, but a wall of Pending pods is a confusing thing to discover.
+    minReplicas: 1
+    maxReplicas: 3
   resources:
     requests:
       cpu: 100m
@@ -70,8 +77,16 @@ worker:
   concurrency: 2 # 2 rather than 4: each prefork child costs ~60m before any work
   autoscaling:
     enabled: false
+    minReplicas: 1
+    maxReplicas: 2
   resources:
     requests:
+      # Measured on this cluster: steady-state CPU is ~2m, but MEMORY sits at
+      # ~168Mi with concurrency 2, so memory is the binding constraint and the
+      # request is sized from it. Note the CPU figure looks alarming for the
+      # first few seconds -- forking the prefork children spikes it well past
+      # the request, and the first HPA scrape can catch that transient. The
+      # stabilisation window absorbs it; it is not a reason to raise the request.
       cpu: 100m
       memory: 192Mi
     limits:
