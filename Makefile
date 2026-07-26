@@ -139,8 +139,24 @@ shell-backend: ## Shell inside the API container
 smoke: ## Smoke test the local stack
 	./scripts/smoke-test.sh http://localhost:8080
 
-load-test: ## k6 load test against the local stack
-	k6 run scripts/load-test.js
+traffic: ## Generate light traffic so the dashboards have something to show
+	bash scripts/generate-traffic.sh $${BASE_URL:-http://localhost:8080} $${DURATION:-30}
+
+load-test: ## k6 load test against the local stack (uses Docker if k6 is not installed)
+	@# k6 is a separate install and most people following the local runbook will
+	@# not have it. Falling back to the container means `make load-test` works
+	@# out of the box instead of failing with "k6: command not found".
+	@#
+	@# BASE_URL differs between the two paths on purpose: a container cannot
+	@# reach the host as `localhost`.
+	@if command -v k6 >/dev/null 2>&1; then \
+		k6 run -e BASE_URL=$${BASE_URL:-http://localhost:8080} scripts/load-test.js; \
+	else \
+		echo "k6 is not installed — running it in Docker instead"; \
+		docker run --rm -i --add-host host.docker.internal:host-gateway \
+			-e BASE_URL=$${BASE_URL:-http://host.docker.internal:8080} \
+			grafana/k6 run - < scripts/load-test.js; \
+	fi
 
 helm-lint: ## Lint the Helm chart against every values file
 	helm lint k8s/helm/urlshortener --strict

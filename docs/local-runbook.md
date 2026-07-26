@@ -41,9 +41,30 @@ cluster you can safely break.
 
 ```bash
 cp .env.example .env
-make up-obs          # app + Postgres + Redis + OTel + Jaeger + Prometheus + Grafana + Flower
+make up-obs          # app + Postgres + Redis + OTel + Jaeger + Prometheus + Grafana
 make ps
 ```
+
+`make up` starts only the application. `up-obs` adds the observability stack.
+**Flower sits behind a third profile** and neither target starts it, so for the
+full tour below run everything:
+
+```bash
+docker compose --profile observability --profile tools up --build -d
+```
+
+> **No `make`?** It is not installed by default on Windows and Git Bash does not
+> provide it. Every target is a thin wrapper, so use the command directly:
+>
+> | Instead of | Run |
+> |---|---|
+> | `make up` | `docker compose up --build -d` |
+> | `make up-obs` | `docker compose --profile observability up --build -d` |
+> | *(+ Flower)* | `docker compose --profile observability --profile tools up --build -d` |
+> | `make ps` / `make logs` | `docker compose ps` / `docker compose logs -f` |
+> | `make down` / `make clean` | `docker compose down` / `docker compose down -v` |
+> | `make smoke` | `bash scripts/smoke-test.sh http://localhost:8080` |
+> | `make traffic` | `bash scripts/generate-traffic.sh http://localhost:8080 30` |
 
 `make up` starts just the application; `up-obs` adds the observability stack.
 `.env` sets `COMPOSE_FILE=docker/docker-compose.yml`, which is why a bare
@@ -58,7 +79,7 @@ make ps
 | http://localhost:3000 | **Grafana** | admin / admin |
 | http://localhost:9090 | **Prometheus** | queries and alert rules |
 | http://localhost:16686 | **Jaeger** | distributed traces |
-| http://localhost:5555 | **Flower** | Celery queue and workers |
+| http://localhost:5555 | **Flower** | Celery queue and workers — needs `--profile tools` |
 
 Verify the whole path in one command — the same script the deployment pipeline
 ran against AWS:
@@ -119,8 +140,21 @@ reason to run locally at all. Make some traffic first, or every panel is
 honestly empty:
 
 ```bash
-make load-test       # k6
+make traffic                          # ~30s of redirects, misses, writes and queries
+# or: bash scripts/generate-traffic.sh http://localhost:8080 30
 ```
+
+That is a traffic *generator*, not a load test — it depends on nothing but
+curl, and its job is to move the needles. The real load test is
+[scripts/load-test.js](../scripts/load-test.js), which ramps to 400 virtual
+users over five minutes and judges the result against the SLOs:
+
+```bash
+make load-test        # runs k6 in Docker if k6 is not installed
+```
+
+Pointing a 400-VU ramp at a laptop mostly measures the laptop, so save it for
+when you are testing a change to the hot path rather than filling a dashboard.
 
 ### Grafana — is it healthy?
 
@@ -139,9 +173,9 @@ database call took 40ms of the 45ms" in about ten seconds.
 
 ### Flower — what is the queue doing?
 
-http://localhost:5555. Click a short link, then watch the task arrive, run and
-complete. Clicks are recorded asynchronously, and this is the clearest view of
-that you will get anywhere.
+http://localhost:5555, if you started the `tools` profile. Click a short link,
+then watch the task arrive, run and complete. Clicks are recorded
+asynchronously, and this is the clearest view of that you will get anywhere.
 
 ### Prometheus — ask it yourself
 
@@ -390,6 +424,21 @@ ADMIN_API_KEY="$ADMIN_KEY" ./scripts/smoke-test.sh http://localhost:8080
 
 Expect **24 passed**. The cloud run reports 25 — the extra check is "HSTS is
 enabled", which Cloudflare adds. There is no Cloudflare here.
+
+> **The ingress here is host-based, and that bites anything in a container.**
+> The rule matches `Host: localhost`, so a request arriving with any other Host
+> header gets a 404 from ingress-nginx rather than reaching the application.
+> From your shell this is invisible, because curl sets `Host: localhost`
+> automatically. From a container it is not: reaching the host as
+> `host.docker.internal:8080` returns **404**, and the identical request with
+> `Host: localhost` returns **200**. Worth knowing before concluding the
+> deployment is broken.
+>
+> ```bash
+> docker run --rm curlimages/curl -s -o /dev/null -w '%{http_code}\n' \
+>   --add-host host.docker.internal:host-gateway \
+>   -H 'Host: localhost' http://host.docker.internal:8080/health
+> ```
 
 ## 6. Optional: make the HPAs work
 
