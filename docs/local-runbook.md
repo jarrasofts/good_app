@@ -75,20 +75,15 @@ installed, so you do not need it. `jq` makes structured logs readable.
 ## Start it
 
 ```bash
-cp .env.example .env
-make up-obs          # app + Postgres + Redis + OTel + Jaeger + Prometheus + Grafana
-make ps
+make up-obs
 ```
 
-`make up` starts only the application. `up-obs` adds the observability stack.
-**Flower sits behind a third profile** and neither target starts it, so for the
-full tour below run everything:
+That is the whole thing. It creates `.env` if you do not have one, builds the
+images, and starts the application, PostgreSQL, Redis, the OpenTelemetry
+collector, Jaeger, Prometheus, Grafana and Flower — then prints every URL.
 
-```bash
-docker compose --profile observability --profile tools up --build -d
-```
-
-`make help` lists every target.
+`make up` is the smaller version: the application and its two dependencies, no
+observability. Use it when you only want the app. `make help` lists everything.
 
 `make up` starts just the application; `up-obs` adds the observability stack.
 `.env` sets `COMPOSE_FILE=docker/docker-compose.yml`, which is why a bare

@@ -46,16 +46,31 @@ up: ## Start the full stack (http://localhost:8080)
 	@echo ""
 	@echo "  Follow the logs with: make logs"
 
-up-obs: ## Start the stack plus Jaeger, Prometheus and Grafana
-	@# OTEL_ENABLED defaults to false, because the exporter retries against a
-	@# collector that does not exist in the plain `make up` stack. This target is
-	@# the one that starts the collector and Jaeger, so it is also the one that
-	@# should turn tracing on -- otherwise Jaeger comes up with no services in it
-	@# and looks broken.
-	OTEL_ENABLED=true $(COMPOSE) --profile observability up --build -d
-	@echo "  Jaeger ....... http://localhost:16686"
+up-obs: ## Start EVERYTHING: the app plus Jaeger, Prometheus, Grafana and Flower
+	@# One command, on purpose. This is the target the local runbook points at,
+	@# and needing to remember a .env copy, a second profile and an environment
+	@# variable to get a working observability stack is three chances to get it
+	@# wrong before seeing anything.
+	@test -f .env || (echo "Creating .env from .env.example"; cp .env.example .env)
+	@# Both profiles: `observability` carries the collector, Jaeger, Prometheus
+	@# and Grafana; Flower lives under `tools`. Starting one without the other
+	@# leaves a dead port behind a documented URL.
+	@#
+	@# OTEL_ENABLED defaults to false because the exporter otherwise retries
+	@# against a collector that does not exist in the plain `make up` stack. This
+	@# is the target that starts the collector, so it is the one that turns
+	@# tracing on -- without it Jaeger comes up with no services and looks broken.
+	OTEL_ENABLED=true $(COMPOSE) --profile observability --profile tools up --build -d
+	@echo ""
+	@echo "  App .......... http://localhost:8080"
+	@echo "  Analytics .... http://localhost:8080/analytics  (key: see ADMIN_API_KEY in .env)"
+	@echo "  API docs ..... http://localhost:8000/docs"
+	@echo "  Grafana ...... http://localhost:3000   (admin/admin)"
 	@echo "  Prometheus ... http://localhost:9090"
-	@echo "  Grafana ...... http://localhost:3000 (admin/admin)"
+	@echo "  Jaeger ....... http://localhost:16686"
+	@echo "  Flower ....... http://localhost:5555   (admin/admin)"
+	@echo ""
+	@echo "  Next: make traffic   (fills the dashboards)   |   make smoke   (verifies it)"
 
 down: ## Stop the stack (volumes are preserved)
 	$(COMPOSE) down
