@@ -41,6 +41,14 @@ export function HomePage() {
             Following the link returns a cached 301 and queues the click event — the redirect
             never waits on the analytics write.
           </li>
+          <li>
+            A background worker drains that queue and records each click in PostgreSQL. If it
+            falls behind, redirects keep working — only the numbers lag.
+          </li>
+          <li>
+            The dashboard aggregates those clicks on demand, behind an API key, and caches the
+            result briefly so a refresh does not re-run the query.
+          </li>
         </ol>
       </section>
     </div>
