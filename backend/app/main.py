@@ -64,8 +64,11 @@ def _lifespan_factory(settings: Settings) -> Any:
             base_url=settings.public_base_url,
         )
 
-        engine = get_engine()
-        setup_telemetry(app, engine, settings)
+        # NOTE: telemetry is set up in `create_app`, NOT here. Instrumenting
+        # FastAPI installs ASGI middleware, and Starlette refuses to accept
+        # middleware once startup has begun -- which is exactly where a lifespan
+        # runs. See the comment at the call site.
+        #
         # Re-apply settings in case the module-level Celery app was built before
         # the environment was fully populated (the test-suite does exactly this).
         configure_celery_app(celery_app, settings)
@@ -123,6 +126,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # endpoint (a 404 plus a pointless database lookup, several times a second).
     _register_metrics(app, settings)
     _register_routers(app)
+
+    # MUST happen during construction, not in the lifespan.
+    #
+    # Instrumenting FastAPI installs an ASGI middleware, and Starlette raises
+    # "Cannot add middleware after an application has started" once startup is
+    # under way -- which is precisely when a lifespan function runs. Calling this
+    # from the lifespan therefore failed on every boot, and because the
+    # instrumentation helper logs the failure and carries on, the only evidence
+    # was one warning line in the startup logs.
+    #
+    # The visible symptom was subtle enough to survive review: traces still
+    # appeared in Jaeger, because the Redis and SQLAlchemy instrumentations are
+    # not middleware and installed fine. But every span was a bare client call
+    # with no parent, so there was no `POST /api/links` to open and no way to see
+    # which database queries belonged to which request -- the entire point of
+    # distributed tracing.
+    #
+    # Added last so the tracing middleware is outermost (Starlette applies
+    # middleware in reverse), which makes the server span enclose every other
+    # middleware rather than starting after them.
+    setup_telemetry(app, get_engine(), settings)
 
     return app
 

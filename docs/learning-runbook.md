@@ -9,6 +9,10 @@ here is real and runs against the real system.
 [ADR.md](ADR.md). This document answers a third question: *what is here, how do
 I look at it, and what happens if I poke it?*
 
+**No cloud environment running?** [local-runbook.md](local-runbook.md) covers
+the same ground on a laptop, and for observability it covers *more* — Grafana,
+Prometheus and Jaeger only ever run locally.
+
 The single most useful habit while reading: **run the command before you read
 the explanation.** The explanation will make more sense, and occasionally the
 system will disagree with the document — at which point the system is right and

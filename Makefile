@@ -46,11 +46,31 @@ up: ## Start the full stack (http://localhost:8080)
 	@echo ""
 	@echo "  Follow the logs with: make logs"
 
-up-obs: ## Start the stack plus Jaeger, Prometheus and Grafana
-	$(COMPOSE) --profile observability up --build -d
-	@echo "  Jaeger ....... http://localhost:16686"
+up-obs: ## Start EVERYTHING: the app plus Jaeger, Prometheus, Grafana and Flower
+	@# One command, on purpose. This is the target the local runbook points at,
+	@# and needing to remember a .env copy, a second profile and an environment
+	@# variable to get a working observability stack is three chances to get it
+	@# wrong before seeing anything.
+	@test -f .env || (echo "Creating .env from .env.example"; cp .env.example .env)
+	@# Both profiles: `observability` carries the collector, Jaeger, Prometheus
+	@# and Grafana; Flower lives under `tools`. Starting one without the other
+	@# leaves a dead port behind a documented URL.
+	@#
+	@# OTEL_ENABLED defaults to false because the exporter otherwise retries
+	@# against a collector that does not exist in the plain `make up` stack. This
+	@# is the target that starts the collector, so it is the one that turns
+	@# tracing on -- without it Jaeger comes up with no services and looks broken.
+	OTEL_ENABLED=true $(COMPOSE) --profile observability --profile tools up --build -d
+	@echo ""
+	@echo "  App .......... http://localhost:8080"
+	@echo "  Analytics .... http://localhost:8080/analytics  (key: see ADMIN_API_KEY in .env)"
+	@echo "  API docs ..... http://localhost:8000/docs"
+	@echo "  Grafana ...... http://localhost:3000   (admin/admin)"
 	@echo "  Prometheus ... http://localhost:9090"
-	@echo "  Grafana ...... http://localhost:3000 (admin/admin)"
+	@echo "  Jaeger ....... http://localhost:16686"
+	@echo "  Flower ....... http://localhost:5555   (admin/admin)"
+	@echo ""
+	@echo "  Next: make traffic   (fills the dashboards)   |   make smoke   (verifies it)"
 
 down: ## Stop the stack (volumes are preserved)
 	$(COMPOSE) down
@@ -139,13 +159,53 @@ shell-backend: ## Shell inside the API container
 smoke: ## Smoke test the local stack
 	./scripts/smoke-test.sh http://localhost:8080
 
-load-test: ## k6 load test against the local stack
-	k6 run scripts/load-test.js
+traffic: ## Generate light traffic so the dashboards have something to show
+	bash scripts/generate-traffic.sh $${BASE_URL:-http://localhost:8080} $${DURATION:-30}
+
+load-test: ## k6 load test against the local stack (uses Docker if k6 is not installed)
+	@# k6 is a separate install and most people following the local runbook will
+	@# not have it. Falling back to the container means `make load-test` works
+	@# out of the box instead of failing with "k6: command not found".
+	@#
+	@# BASE_URL differs between the two paths on purpose: a container cannot
+	@# reach the host as `localhost`.
+	@if command -v k6 >/dev/null 2>&1; then \
+		k6 run -e BASE_URL=$${BASE_URL:-http://localhost:8080} scripts/load-test.js; \
+	else \
+		echo "k6 is not installed — running it in Docker instead"; \
+		docker run --rm -i --add-host host.docker.internal:host-gateway \
+			-e BASE_URL=$${BASE_URL:-http://host.docker.internal:8080} \
+			grafana/k6 run - < scripts/load-test.js; \
+	fi
+
+KIND_CLUSTER ?= urlshortener
+INGRESS_NGINX_VERSION ?= controller-v1.15.1
+
+kind-up: ## Create a local kind cluster with an ingress controller
+	kind create cluster --config k8s/kind/cluster.yaml --wait 120s
+	kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/$(INGRESS_NGINX_VERSION)/deploy/static/provider/kind/deploy.yaml
+	kubectl wait -n ingress-nginx --for=condition=ready pod \
+		--selector=app.kubernetes.io/component=controller --timeout=180s
+
+kind-deploy: ## Build, side-load and deploy the chart onto the kind cluster
+	bash scripts/kind-deploy.sh
+
+kind-metrics: ## Install metrics-server so the HPAs report real numbers
+	kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+	@# kind's kubelet serving certificates are self-signed for the node IP, so
+	@# without this the scraper never becomes ready and every HPA reads <unknown>.
+	kubectl -n kube-system patch deployment metrics-server --type=json \
+		-p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+	kubectl -n kube-system rollout status deployment/metrics-server --timeout=180s
+
+kind-down: ## Delete the kind cluster and everything in it
+	kind delete cluster --name $(KIND_CLUSTER)
 
 helm-lint: ## Lint the Helm chart against every values file
 	helm lint k8s/helm/urlshortener --strict
 	helm lint k8s/helm/urlshortener --strict --values k8s/helm/urlshortener/values-staging.yaml
 	helm lint k8s/helm/urlshortener --strict --values k8s/helm/urlshortener/values-production.yaml
+	helm lint k8s/helm/urlshortener --strict --values k8s/helm/urlshortener/values-kind.yaml
 
 helm-template: ## Render the chart to stdout (for reviewing a change)
 	helm template urlshortener k8s/helm/urlshortener \
